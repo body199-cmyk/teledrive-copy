@@ -326,11 +326,14 @@ def _render_shell(
                         _select_refs = _step_select(ctx, binder, seed, flow_text)
                     with gr.Group(elem_classes=["td-card"], visible=show["step4"]) as step4_group:
                         _queue_refs = _step_queue(ctx, binder, seed, lang, show, flow_text)
+                        # The channel copy is part of THIS step, not a card of its
+                        # own: the destination is a choice on the screen he already
+                        # uses, and its controls sit under the same selection.
+                        with gr.Group(elem_classes=["td-copy-inline"]) as step6_group:
+                            _copy_refs = _step_copy(ctx, binder, seed, _queue_refs["queue_table"])
                     with gr.Group(elem_classes=["td-card"], visible=show["step5"]) as step5_group:
                         _monitor_refs = _step_monitor(ctx, binder, seed)
                     _logs_refs = _monitor_refs["logs"]
-                    with gr.Group(elem_classes=["td-card"]) as step6_group:
-                        _copy_refs = _step_copy(ctx, binder, seed, _queue_refs["queue_table"])
                     _set_refs = _advanced(ctx, binder, seed, lang)
 
             _analyze_refs = dict(_scan_refs)
