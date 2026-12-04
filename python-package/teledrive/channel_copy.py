@@ -237,6 +237,18 @@ class OrderGate:
         async with cond:
             await cond.wait_for(lambda: self._next >= int(seq))
 
+    async def wait_window(self, seq: int, width: int) -> None:
+        """Wait until ``seq`` is within ``width`` positions of the next to post.
+
+        This replaces a first-come upload slot pool. With one, later rows could
+        hold every slot while waiting on an earlier row that never got one. A
+        window anchored on the next position always contains that position.
+        """
+        cond = self._condition()
+        width = max(1, int(width))
+        async with cond:
+            await cond.wait_for(lambda: int(seq) < self._next + width)
+
     async def advance(self, seq: int) -> None:
         cond = self._condition()
         async with cond:

@@ -868,3 +868,58 @@ def test_a_row_left_in_pending_still_ends_uploaded_after_a_post(tmp_path, monkey
     asyncio.run(manager._run_channel_upload(item, {"probe": None}, path))
 
     assert queue.state == "Uploaded"
+
+
+def test_window_lets_the_next_row_in_and_holds_later_rows_out():
+    async def scenario():
+        gate = channel_copy.OrderGate(next_seq=161)
+        entered = []
+
+        async def row(seq):
+            await gate.wait_window(seq, 8)
+            entered.append(seq)
+
+        # Rows 162..169 arrive first and fill the window except 161's place.
+        later = [asyncio.create_task(row(s)) for s in range(162, 175)]
+        await asyncio.sleep(0.05)
+        assert sorted(entered) == list(range(162, 169))  # 169+ are outside 161..168
+        # The next-in-order row still gets in even though others hold slots.
+        await asyncio.wait_for(row(161), timeout=1)
+        assert 161 in entered
+        # Posting 161 moves the window and admits the next row.
+        await gate.advance(161)
+        await asyncio.sleep(0.05)
+        assert 169 in entered and 170 not in entered
+        for task in later:
+            task.cancel()
+        await asyncio.gather(*later, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_next_row_stages_even_when_the_staging_budget_is_full(monkeypatch):
+    from teledrive.transfer_manager import TransferManager
+    from teledrive.queue_manager import QueueManager
+
+    waited = []
+
+    class Budget:
+        async def wait_for_room(self, size):
+            waited.append(size)
+
+    class Svc:
+        staging_budget = Budget()
+
+        def gate_for(self, _chat):
+            return channel_copy.OrderGate(next_seq=161)
+
+        async def stage_upload(self, item, actual, progress_cb=None):
+            return {"ok": True}
+
+    manager = TransferManager(object(), None, "folder", queue=QueueManager())
+    for seq, expect_wait in ((161, False), (165, True)):
+        waited.clear()
+        item = SimpleNamespace(id="x", dest_seq=seq, destination_chat_id=1, size_bytes=10)
+        svc = Svc()
+        asyncio.run(manager._stage_channel_item(item, svc, Path("/nonexistent/f")))
+        assert bool(waited) is expect_wait

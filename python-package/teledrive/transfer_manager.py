@@ -464,7 +464,8 @@ class TransferManager:
         download permit is released, which keeps at most MAX_PENDING_UPLOADS
         finished files on disk while still allowing downloads to continue.
         """
-        buffer_slot = self._copy_buffer() if self._is_channel_item(item) else self._upload_buffer()
+        channel = self._is_channel_item(item)
+        buffer_slot = None if channel else self._upload_buffer()
         async with self._semaphore():
             if self._stop.is_set() or self.item_stopped(item.id):
                 self._queue.try_transition(item.id, "Stopped")
@@ -472,6 +473,16 @@ class TransferManager:
             if not await self._download_stage(item):
                 return
         # Do not hold a Telegram download permit while waiting for Drive's buffer.
+        if channel:
+            # Ordered window, not a slot pool: the next row to post is always
+            # inside it, so later rows can never starve it of an upload slot.
+            service = self.channel_copy
+            if service is not None:
+                await service.gate_for(int(item.destination_chat_id or 0)).wait_window(
+                    int(item.dest_seq or 1), max(1, COPY_MAX_PENDING_FILES)
+                )
+            await self._upload_stage(item)
+            return
         await buffer_slot.acquire()
         try:
             await self._upload_stage(item)
@@ -1063,7 +1074,11 @@ class TransferManager:
         # Hold this file back while the staged pile is at its cap: staging more
         # than the disk can carry is what would kill a 275 GB run halfway.
         size = actual.stat().st_size if actual.exists() else int(item.size_bytes or 0)
-        await service.staging_budget.wait_for_room(size)
+        # The row that posts next never waits for room: later staged files hold
+        # the budget and cannot release it until this one posts.
+        gate = service.gate_for(int(item.destination_chat_id or 0))
+        if int(item.dest_seq or 1) > gate.next_seq:
+            await service.staging_budget.wait_for_room(size)
         return await service.stage_upload(item, actual, progress_cb=up_cb)
 
     async def _run_channel_upload(
