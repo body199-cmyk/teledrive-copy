@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
@@ -35,6 +36,9 @@ from .channel_index import IndexEntry, build_index_parts, publish_index
 from .config import (
     COPY_INDEX_REFRESH_EVERY,
     COPY_INDEX_REFRESH_SECONDS,
+    COPY_STAGE_MAX_BYTES,
+    COPY_STAGE_MIN_FREE_BYTES,
+    COPY_STAGE_TTL_SECONDS,
     COPY_STALL_SECONDS,
     COPY_UPLOAD_WORKERS,
     DRIVE_APPDATA_FOLDER,
@@ -109,6 +113,79 @@ class CopyPlan:
             "pending_bytes": self.pending_bytes,
             "pending_human": human_bytes(self.pending_bytes),
         }
+
+
+class StagingBudget:
+    """Cap the bytes that may sit uploaded-but-unposted on the local disk.
+
+    A staged file waits for its turn to post, and at eight workers several
+    multi-GB lectures can wait at once. This keeps that pile under a cap and,
+    as it fills, hands out fewer upload workers instead of letting the Colab
+    disk fill up. Keyed by local path so re-staging one file never counts its
+    bytes twice.
+    """
+
+    def __init__(
+        self,
+        max_bytes: int = COPY_STAGE_MAX_BYTES,
+        min_free_bytes: int = COPY_STAGE_MIN_FREE_BYTES,
+    ) -> None:
+        self.max_bytes = max(1, int(max_bytes))
+        self.min_free_bytes = max(0, int(min_free_bytes))
+        self._sizes: dict[str, int] = {}
+        self._staged = 0
+        self._room = asyncio.Event()
+        self._room.set()
+
+    @property
+    def staged_bytes(self) -> int:
+        return self._staged
+
+    def workers(self, wanted: int, free_bytes: int | None = None) -> int:
+        """How many upload streams to use right now."""
+        wanted = max(1, int(wanted))
+        if free_bytes is not None and free_bytes < self.min_free_bytes:
+            return 1
+        used = self._staged / float(self.max_bytes)
+        if used >= 0.75:
+            return 1
+        if used >= 0.5:
+            return max(1, wanted // 2)
+        return wanted
+
+    def reserve(self, key: str, size: int) -> None:
+        size = max(0, int(size))
+        previous = self._sizes.get(str(key), 0)
+        if size > previous:
+            self._staged += size - previous
+        self._sizes[str(key)] = max(previous, size)
+
+    def release(self, key: str) -> None:
+        size = self._sizes.pop(str(key), 0)
+        self._staged = max(0, self._staged - size)
+        self._room.set()
+
+    async def wait_for_room(self, size: int) -> None:
+        """Block while staging this file would push the pile past the cap.
+
+        A single file larger than the whole cap is staged anyway (the pile is
+        empty by then), so one huge lecture can never deadlock the run.
+        """
+        size = max(0, int(size))
+        while self._staged > 0 and self._staged + size > self.max_bytes:
+            self._room.clear()
+            try:
+                await asyncio.wait_for(self._room.wait(), timeout=0.25)
+            except asyncio.TimeoutError:
+                continue
+
+
+def free_disk_bytes(path: Any) -> int | None:
+    """Free bytes on the volume holding ``path``; None when it cannot be read."""
+    try:
+        return int(shutil.disk_usage(str(Path(path).parent)).free)
+    except (OSError, ValueError):
+        return None
 
 
 class OrderGate:
@@ -289,6 +366,7 @@ class ChannelCopyService:
         self._speed_samples: dict[int, tuple[float, int]] = {}
         self._benchmark: dict[str, Any] = {}
         self._stall_streak = 0
+        self.staging_budget = StagingBudget()
 
     # ---- connection helpers ------------------------------------------------
 
@@ -490,40 +568,94 @@ class ChannelCopyService:
 
     # ---- upload ------------------------------------------------------------
 
-    async def upload_item(self, item: MediaItem, path: Path, progress_cb: Any = None) -> dict[str, Any]:
-        """Send one downloaded file to its destination channel and verify it.
+    def release_staged(self, path: Any) -> None:
+        """Stop counting a local file against the staging budget."""
+        self.staging_budget.release(str(path))
 
-        Returns the destination message id, the kind actually sent and the size
-        Telegram reports. Raises on a size/name mismatch so the queue retries.
+    async def stage_upload(
+        self, item: MediaItem, path: Path, progress_cb: Any = None, workers: int | None = None
+    ) -> dict[str, Any]:
+        """Push the bytes to Telegram WITHOUT posting a message.
+
+        This is the slow half of a copy, so it runs on as many items at once as
+        the queue has workers. The returned handle is what the ordered poster
+        later points messages.sendMedia at.
+        """
+        client = self._telegram()
+        probe = probe_media(path)
+        name = item.original_name or path.name
+        size = path.stat().st_size if path.exists() else int(item.size_bytes or 0)
+        await self.staging_budget.wait_for_room(size)
+        streams = self.staging_budget.workers(
+            COPY_UPLOAD_WORKERS if workers is None else workers,
+            free_bytes=free_disk_bytes(path),
+        )
+        handle = await client.upload_bytes(
+            str(path), workers=streams, progress_callback=progress_cb
+        )
+        self.staging_budget.reserve(str(path), size)
+        return {
+            "file": handle,
+            "probe": probe,
+            "name": name,
+            "kind": "video" if (probe.is_video and probe.width and probe.height) else "document",
+            "staged_at": time.monotonic(),
+            "size": size,
+            "workers": streams,
+            "path": str(path),
+        }
+
+    @staticmethod
+    def staged_is_stale(staged: dict[str, Any]) -> bool:
+        """True when a staged file waited so long its handle may be dead."""
+        staged_at = float(staged.get("staged_at") or 0.0)
+        return (time.monotonic() - staged_at) > COPY_STAGE_TTL_SECONDS
+
+    async def post_staged(
+        self, item: MediaItem, path: Path, staged: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Post an already-uploaded file in its source position, then verify it.
+
+        Called under the order gate, so the destination channel ends up
+        oldest-to-newest even though the uploads themselves finished out of
+        order. A handle that went stale while waiting is re-uploaded here
+        rather than posted, because a dead file reference would post nothing
+        usable and would look like a lost lecture.
         """
         client = self._telegram()
         chat_id = int(item.destination_chat_id or 0)
         if not chat_id:
             raise TeleDriveError("row has no destination channel", "err.channel_no_dest")
-        probe = probe_media(path)
-        name = item.original_name or path.name
+        if self.staged_is_stale(staged):
+            _log.warning("staged file for seq=%s went stale; re-uploading", item.dest_seq)
+            staged = await self.stage_upload(item, path)
+        probe = staged["probe"]
+        name = str(staged["name"])
         caption = f"{item.dest_seq}. {name}" if item.dest_seq else name
-        if probe.is_video and probe.width and probe.height:
-            message = await client.send_channel_video(
-                chat_id,
-                str(path),
-                name,
-                probe,
-                caption=None,
-                workers=COPY_UPLOAD_WORKERS,
-                progress_callback=progress_cb,
+        if staged["kind"] == "video":
+            message = await client.post_uploaded_video(
+                chat_id, staged["file"], name, probe, caption=None
             )
             kind = "video"
         else:
-            message = await client.send_channel_document(
-                chat_id,
-                str(path),
-                name,
-                caption=None,
-                workers=COPY_UPLOAD_WORKERS,
-                progress_callback=progress_cb,
+            message = await client.post_uploaded_document(
+                chat_id, staged["file"], name, caption=None
             )
             kind = "document"
+        result = self._verify_posted(item, path, message, kind, caption, probe)
+        self.staging_budget.release(str(path))
+        return result
+
+    def _verify_posted(
+        self,
+        item: MediaItem,
+        path: Path,
+        message: Any,
+        kind: str,
+        caption: str,
+        probe: Any,
+    ) -> dict[str, Any]:
+        """Read the posted message back and refuse a size or name mismatch."""
         document = getattr(message, "document", None)
         remote_size = _row_int(getattr(document, "size", 0))
         remote_name = ""
@@ -532,6 +664,7 @@ class ChannelCopyService:
                 remote_name = str(getattr(attribute, "file_name", "") or "")
                 break
         local_size = path.stat().st_size
+        name = item.original_name or path.name
         if remote_size and local_size and remote_size != local_size:
             raise TeleDriveError(
                 f"destination size mismatch: sent {local_size} got {remote_size}",
@@ -550,6 +683,13 @@ class ChannelCopyService:
             "caption": caption,
             "probe": probe.as_dict(),
         }
+
+    async def upload_item(
+        self, item: MediaItem, path: Path, progress_cb: Any = None
+    ) -> dict[str, Any]:
+        """Upload and post in one step, for callers with no pipeline."""
+        staged = await self.stage_upload(item, path, progress_cb=progress_cb)
+        return await self.post_staged(item, path, staged)
 
     # ---- index -------------------------------------------------------------
 

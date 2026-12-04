@@ -920,6 +920,11 @@ class TransferManager:
         if service is None:
             raise RuntimeError("channel copy service is not available")
         gate = service.gate_for(int(item.destination_chat_id or 0))
+        safe = sanitize_filename(
+            item.safe_name or item.original_name or f"{item.id}.{item.extension}"
+        )
+        actual = Path(item.temp_path) if item.temp_path else temp_path_for(item.id, safe)
+        staged: dict[str, Any] = {}
         attempt = 0
         while True:
             attempt += 1
@@ -929,9 +934,16 @@ class TransferManager:
             if self._stop.is_set() or not await self._wait_item(item.id):
                 self._stop_item_row(item)
                 return
-            await gate.wait_turn(int(item.dest_seq or 1))
             try:
-                await self._run_channel_upload(item)
+                # Stage the bytes BEFORE waiting for the turn. Uploading is the
+                # slow half (about 0.72 MB/s per stream, near-linear to 8), so
+                # it runs N-wide across different files; only the post has to be
+                # in source order, and posting a staged file is fast.
+                if not staged or service.staged_is_stale(staged):
+                    self._queue.transition(item.id, "Uploading")
+                    staged = await self._stage_channel_item(item, service, actual)
+                await gate.wait_turn(int(item.dest_seq or 1))
+                await self._run_channel_upload(item, staged, actual)
                 return
             except TransferPaused:
                 self._pause_item_row(item)
@@ -970,6 +982,7 @@ class TransferManager:
                     self._queue.try_transition(item.id, "Failed", reason=err.code)
                     PROGRESS.finish_item(item.id, ok=False)
                     service.record_failure(item, err.code)
+                    service.release_staged(actual)
                     await gate.advance(int(item.dest_seq or 1))
                     service.persist_state()
                     _log.warning("copy item failed permanently id=%s code=%s", item.id, err.code)
@@ -978,7 +991,26 @@ class TransferManager:
                 await sleep_for_error(err, attempt)
                 self._queue.try_transition(item.id, "Pending", reason="retry")
 
-    async def _run_channel_upload(self, item: MediaItem) -> None:
+    async def _stage_channel_item(
+        self, item: MediaItem, service: Any, actual: Path
+    ) -> dict[str, Any]:
+        """Upload the bytes without posting; safe to run N-wide."""
+
+        def up_cb(current: int, total: int) -> None:
+            self._raise_if_interrupted(item.id)
+            PROGRESS.update(item.id, current, phase="upload")
+            if self._should_persist(item.id, force=False):
+                db.upsert_item(item)
+
+        # Hold this file back while the staged pile is at its cap: staging more
+        # than the disk can carry is what would kill a 275 GB run halfway.
+        size = actual.stat().st_size if actual.exists() else int(item.size_bytes or 0)
+        await service.staging_budget.wait_for_room(size)
+        return await service.stage_upload(item, actual, progress_cb=up_cb)
+
+    async def _run_channel_upload(
+        self, item: MediaItem, staged: dict[str, Any], actual: Path
+    ) -> None:
         """One posting attempt: send, verify by read-back, then delete the file.
 
         Ordering of the durable writes matters: the destination message id is
@@ -987,21 +1019,10 @@ class TransferManager:
         the posted message or a row that re-posts, never a silent loss.
         """
         service = self.channel_copy
-        safe = sanitize_filename(item.safe_name or item.original_name or f"{item.id}.{item.extension}")
-        actual = Path(item.temp_path) if item.temp_path else temp_path_for(item.id, safe)
         if not actual.exists():
             raise RuntimeError("downloaded file missing")
 
-        self._queue.transition(item.id, "Uploading")
-        loop = asyncio.get_running_loop()
-
-        def up_cb(current: int, total: int) -> None:
-            self._raise_if_interrupted(item.id)
-            PROGRESS.update(item.id, current, phase="upload")
-            if self._should_persist(item.id, force=False):
-                db.upsert_item(item)
-
-        result = await service.upload_item(item, actual, progress_cb=up_cb)
+        result = await service.post_staged(item, actual, staged)
         self._queue.transition(item.id, "Verifying")
         service.record_success(item, result)
         self._queue.transition(

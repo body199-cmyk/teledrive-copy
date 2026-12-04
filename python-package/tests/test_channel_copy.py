@@ -10,15 +10,21 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
 
+from pathlib import Path
+
+from teledrive import channel_copy
 from teledrive import database as db
+from teledrive.config import COPY_STAGE_TTL_SECONDS
 from teledrive.channel_copy import (
     DESTINATION_TELEGRAM,
     ChannelCopyService,
     OrderGate,
+    StagingBudget,
     destination_counts,
     index_entries,
     next_sequence,
@@ -366,3 +372,223 @@ def test_supervise_does_not_call_a_moving_copy_stalled():
     out = service.supervise_once()
     assert out["stalled"] is False
     assert out["state"] == "running"
+
+
+# ---- parallel staging, ordered posting --------------------------------------
+
+
+class _Handle:
+    """What an upload returns: a file reference, not a message."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _PipelineClient(_FakeClient):
+    """Records the two halves apart: the upload (parallel) and the post (ordered)."""
+
+    def __init__(self, size: int = 24) -> None:
+        super().__init__()
+        self.uploads: list[dict] = []
+        self.posts: list[tuple] = []
+        self._next_id = 500
+        self.size = size
+
+    async def upload_bytes(self, file_path, workers=1, progress_callback=None):
+        self.uploads.append({"path": str(file_path), "workers": int(workers)})
+        if progress_callback is not None:
+            progress_callback(self.size, self.size)
+        return _Handle(Path(file_path).name)
+
+    async def post_uploaded_video(self, chat, handle, filename, probe, caption=None, reply_to=None):
+        self.posts.append(("video", int(chat), filename))
+        self._next_id += 1
+        return _Message(self._next_id, self.size, filename)
+
+    async def post_uploaded_document(self, chat, handle, filename, caption=None, reply_to=None):
+        self.posts.append(("document", int(chat), filename))
+        self._next_id += 1
+        return _Message(self._next_id, self.size, filename)
+
+
+def _video_probe():
+    return parse_ffprobe_json(
+        {
+            "streams": [{"codec_type": "video", "width": 1280, "height": 720, "duration": "1843.62"}],
+            "format": {"duration": "1843.62"},
+        }
+    )
+
+
+def _pipeline_service(client):
+    queue_manager = SimpleNamespace(
+        bulk_enqueue=lambda items: list(items), pause=lambda: {}, resume=lambda: {}, stop=lambda: {}
+    )
+    ctx = SimpleNamespace(
+        aio=_FakeAio(),
+        telegram_auth=SimpleNamespace(authorized=True, client=client),
+        drive_client=None,
+        queue_manager=queue_manager,
+    )
+    queue_manager.ctx = ctx
+    return ChannelCopyService(ctx)
+
+
+def _lecture(tmp_path, seq: int, size: int = 24, name: str = "lecture.mp4"):
+    path = tmp_path / f"{seq}-{name}"
+    path.write_bytes(b"x" * size)
+    item = _row(seq, seq, name=name, size=size)
+    item.temp_path = str(path)
+    return item, path
+
+
+def test_a_lecture_is_uploaded_once_then_posted_as_one_playable_video(tmp_path, monkeypatch):
+    """uploadMedia plus sendMedia: one message per source message, playable."""
+    client = _PipelineClient(size=24)
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    item, path = _lecture(tmp_path, 1, 24, "lecture 1.mp4")
+
+    result = asyncio.run(service.upload_item(item, path))
+
+    assert len(client.uploads) == 1
+    assert client.posts == [("video", 5615924620, "lecture 1.mp4")]
+    assert result["kind"] == "video"
+    assert result["message_id"] == 501
+
+
+def test_a_handle_that_went_stale_while_waiting_is_uploaded_again(tmp_path, monkeypatch):
+    """A dead file reference is re-uploaded, never posted as a lost lecture."""
+    client = _PipelineClient(size=24)
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    item, path = _lecture(tmp_path, 2, 24, "lecture 2.mp4")
+
+    async def scenario():
+        staged = await service.stage_upload(item, path)
+        # the post order left it waiting past the handle's lifetime
+        staged["staged_at"] = time.monotonic() - (COPY_STAGE_TTL_SECONDS + 60)
+        return await service.post_staged(item, path, staged)
+
+    result = asyncio.run(scenario())
+
+    assert len(client.uploads) == 2
+    assert client.posts == [("video", 5615924620, "lecture 2.mp4")]
+    assert result["message_id"] == 501
+
+
+def test_uploads_finish_out_of_order_while_posts_stay_in_source_order(tmp_path, monkeypatch):
+    """The gate must order posts only; uploads run N-wide, not one at a time."""
+    client = _PipelineClient(size=24)
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    items = [_lecture(tmp_path, seq, 24, f"lecture {seq}.mp4") for seq in (1, 2, 3)]
+
+    async def scenario():
+        gate = service.gate_for(5615924620)
+        upload_order: list[int] = []
+
+        async def run_one(item, path, delay):
+            await asyncio.sleep(delay)
+            staged = await service.stage_upload(item, path)
+            upload_order.append(int(item.dest_seq))
+            await gate.wait_turn(int(item.dest_seq))
+            await service.post_staged(item, path, staged)
+            await gate.advance(int(item.dest_seq))
+
+        await asyncio.gather(
+            run_one(*items[0], 0.06),
+            run_one(*items[1], 0.03),
+            run_one(*items[2], 0.0),
+        )
+        return upload_order
+
+    upload_order = asyncio.run(scenario())
+
+    assert upload_order == [3, 2, 1]  # newest file uploaded first
+    assert [post[2] for post in client.posts] == [
+        "lecture 1.mp4",
+        "lecture 2.mp4",
+        "lecture 3.mp4",
+    ]
+
+
+def test_staged_bytes_are_capped_and_the_fan_out_drops_before_the_disk_fills():
+    budget = StagingBudget(max_bytes=1000, min_free_bytes=100)
+    assert budget.workers(8) == 8
+    budget.reserve("/a", 500)
+    assert budget.staged_bytes == 500 and budget.workers(8) == 4
+    budget.reserve("/b", 260)
+    assert budget.staged_bytes == 760 and budget.workers(8) == 1
+    budget.release("/a")
+    assert budget.staged_bytes == 260 and budget.workers(8) == 8
+
+
+def test_a_nearly_full_disk_drops_to_one_upload_stream():
+    budget = StagingBudget(max_bytes=1000, min_free_bytes=100)
+    assert budget.workers(8, free_bytes=99) == 1
+    assert budget.workers(8, free_bytes=100) == 8
+
+
+def test_staging_the_same_file_again_never_double_counts_its_bytes():
+    budget = StagingBudget(max_bytes=1000, min_free_bytes=0)
+    budget.reserve("/a", 400)
+    budget.reserve("/a", 400)
+    assert budget.staged_bytes == 400
+    budget.release("/a")
+    assert budget.staged_bytes == 0
+
+
+def test_a_waiter_for_room_resumes_when_staged_bytes_are_released():
+    async def scenario():
+        budget = StagingBudget(max_bytes=100, min_free_bytes=0)
+        budget.reserve("/big", 100)
+        waiter = asyncio.create_task(budget.wait_for_room(50))
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+        budget.release("/big")
+        await asyncio.wait_for(waiter, timeout=5)
+
+    asyncio.run(scenario())
+
+
+def test_a_file_larger_than_the_whole_cap_still_stages_when_nothing_waits():
+    async def scenario():
+        budget = StagingBudget(max_bytes=100, min_free_bytes=0)
+        await asyncio.wait_for(budget.wait_for_room(500), timeout=1)
+
+    asyncio.run(scenario())
+
+
+def test_the_posted_video_carries_streaming_attributes_and_the_real_name():
+    """The client half of the pair: sendMedia with DocumentAttributeVideo."""
+    from types import SimpleNamespace
+
+    from teledrive.telegram_client import TelegramService
+
+    recorded: list[dict] = []
+
+    class _SendFile:
+        async def send_file(self, chat, file, **kwargs):
+            recorded.append({"chat": chat, "file": file, **kwargs})
+            return SimpleNamespace(id=777, document=SimpleNamespace(size=24, attributes=[]))
+
+    async def scenario():
+        service = object.__new__(TelegramService)
+        service.client = _SendFile()
+        return await service.post_uploaded_video(
+            5615924620, "handle", "lecture 1.mp4", _video_probe()
+        )
+
+    asyncio.run(scenario())
+
+    call = recorded[0]
+    assert call["chat"] == 5615924620
+    assert call["force_document"] is False
+    assert call["supports_streaming"] is True
+    assert call["mime_type"] == "video/mp4"
+    kinds = {type(attribute).__name__: attribute for attribute in call["attributes"]}
+    assert "DocumentAttributeVideo" in kinds
+    assert kinds["DocumentAttributeVideo"].supports_streaming is True
+    assert (kinds["DocumentAttributeVideo"].w, kinds["DocumentAttributeVideo"].h) == (1280, 720)
+    assert kinds["DocumentAttributeFilename"].file_name == "lecture 1.mp4"

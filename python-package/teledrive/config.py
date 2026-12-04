@@ -169,7 +169,21 @@ MAX_PENDING_UPLOADS = _bounded_env_int("TELEDRIVE_UPLOAD_BUFFER", 100, 1, 100)
 # before anyone commits to a 275 GB run. COPY_MAX_PENDING_FILES bounds how many
 # finished files may wait on local disk for their turn in the posting order.
 # ---------------------------------------------------------------------------
-COPY_UPLOAD_WORKERS = _bounded_env_int("TELEDRIVE_COPY_UPLOAD_WORKERS", 1, 1, 8)
+COPY_UPLOAD_WORKERS = _bounded_env_int("TELEDRIVE_COPY_UPLOAD_WORKERS", 8, 1, 16)
+# A staged file whose turn to post comes later than this may carry a dead
+# file reference, so it is uploaded again instead of posted.
+COPY_STAGE_TTL_SECONDS = _bounded_env_int("TELEDRIVE_COPY_STAGE_TTL", 1800, 60, 86400)
+# Staging N files at once is what buys the throughput, but every staged lecture
+# sits on the Colab disk until its turn to post. The total staged bytes are
+# capped here, and the upload fan-out drops as the pile approaches the cap
+# instead of filling the disk.
+COPY_STAGE_MAX_BYTES = _bounded_env_int(
+    "TELEDRIVE_COPY_STAGE_MAX_BYTES", 15 * 1024**3, 512 * 1024**2, 100 * 1024**3
+)
+# Below this much free disk, staging drops to a single worker whatever the cap.
+COPY_STAGE_MIN_FREE_BYTES = _bounded_env_int(
+    "TELEDRIVE_COPY_MIN_FREE_BYTES", 2 * 1024**3, 64 * 1024**2, 40 * 1024**3
+)
 COPY_MAX_PENDING_FILES = _bounded_env_int("TELEDRIVE_COPY_PENDING_FILES", 2, 1, 8)
 COPY_INDEX_REFRESH_EVERY = _bounded_env_int("TELEDRIVE_COPY_INDEX_EVERY", 25, 1, 500)
 COPY_INDEX_REFRESH_SECONDS = _bounded_env_int("TELEDRIVE_COPY_INDEX_SECONDS", 600, 30, 86400)

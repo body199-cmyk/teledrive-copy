@@ -935,6 +935,74 @@ class TelegramService:
                 _log.warning("send_file rejected workers=%s; single stream", workers)
         return await self.client.send_file(chat, file_path, **kwargs)
 
+    async def upload_bytes(
+        self,
+        file_path: str,
+        workers: int = 1,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+    ):
+        """Put the bytes on Telegram's servers and return the handle.
+
+        No message is posted here: the handle is what a later
+        messages.sendMedia points at. This is the slow half of a copy, so it is
+        the half that runs many-at-once.
+        """
+        assert self.client
+        kwargs: dict[str, Any] = {"part_size_kb": 512}
+        if progress_callback is not None:
+            kwargs["progress_callback"] = progress_callback
+        if workers and int(workers) > 1:
+            try:
+                return await self.client.upload_file(file_path, workers=int(workers), **kwargs)
+            except TypeError:
+                _log.warning("upload_file rejected workers=%s; single stream", workers)
+        return await self.client.upload_file(file_path, **kwargs)
+
+    async def post_uploaded_video(
+        self,
+        chat: Any,
+        handle: Any,
+        filename: str,
+        probe: Any,
+        caption: Optional[str] = None,
+        reply_to: Optional[int] = None,
+    ):
+        """Post an already-uploaded file as a PLAYABLE video with its real name."""
+        assert self.client
+        from .media_probe import VIDEO_MIME
+
+        return await self.client.send_file(
+            chat,
+            handle,
+            caption=caption,
+            attributes=self._video_attributes(filename, probe),
+            mime_type=VIDEO_MIME,
+            force_document=False,
+            supports_streaming=True,
+            reply_to=reply_to,
+        )
+
+    async def post_uploaded_document(
+        self,
+        chat: Any,
+        handle: Any,
+        filename: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[int] = None,
+    ):
+        """Post an already-uploaded file as a document carrying its real name."""
+        assert self.client
+        from telethon.tl.types import DocumentAttributeFilename
+
+        return await self.client.send_file(
+            chat,
+            handle,
+            caption=caption,
+            attributes=[DocumentAttributeFilename(filename)],
+            force_document=True,
+            reply_to=reply_to,
+        )
+
     async def send_channel_document(
         self,
         chat: Any,
