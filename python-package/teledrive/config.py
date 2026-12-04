@@ -271,3 +271,7 @@ def redact(text: str) -> str:
 COPY_KEEP_ORDER = os.environ.get("TELEDRIVE_COPY_KEEP_ORDER", "0").strip().lower() in (
     "1", "true", "yes", "on",
 )
+
+# Experimental: upload the parts of one big file concurrently (stock Telethon
+# sends them one by one). 1 = off (stock single stream). Try 6 for a test run.
+COPY_PART_WORKERS = _bounded_env_int("TELEDRIVE_COPY_PART_WORKERS", 1, 1, 16)

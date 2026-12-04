@@ -946,3 +946,52 @@ def test_gates_follow_the_keep_order_setting(monkeypatch):
         monkeypatch.setattr(channel_copy, "next_sequence", lambda _c: 1)
         assert service.gate_for(77).ordered is keep
         assert service.reset_gate(77).ordered is keep
+
+
+def test_parallel_part_upload_sends_every_part_once_and_returns_a_big_handle(tmp_path, monkeypatch):
+    from teledrive import telegram_client as tc
+
+    data = bytes(range(256)) * (12 * 1024 * 1024 // 256)  # 12 MB -> 24 parts of 512 KB
+    path = tmp_path / "lecture.mp4"
+    path.write_bytes(data)
+    seen = {}
+    in_flight = {"now": 0, "max": 0}
+
+    class Client:
+        async def __call__(self, request):
+            in_flight["now"] += 1
+            in_flight["max"] = max(in_flight["max"], in_flight["now"])
+            await asyncio.sleep(0.01)
+            in_flight["now"] -= 1
+            seen[request.file_part] = request.bytes
+            assert request.file_total_parts == 24
+            return True
+
+    service = object.__new__(tc.TelegramService)
+    service.client = Client()
+    progress = []
+    handle = asyncio.run(
+        service.upload_parts_parallel(str(path), 6, lambda cur, tot: progress.append((cur, tot)))
+    )
+    assert type(handle).__name__ == "InputFileBig"
+    assert handle.parts == 24 and handle.name == "lecture.mp4"
+    assert sorted(seen) == list(range(24))
+    assert b"".join(seen[i] for i in range(24)) == data
+    assert 2 <= in_flight["max"] <= 6
+    assert progress[-1] == (len(data), len(data))
+
+
+def test_parallel_part_upload_leaves_small_files_to_the_stock_path(tmp_path):
+    from teledrive import telegram_client as tc
+
+    path = tmp_path / "small.bin"
+    path.write_bytes(b"x" * 1024)
+    service = object.__new__(tc.TelegramService)
+    service.client = object()
+    assert asyncio.run(service.upload_parts_parallel(str(path), 6)) is None
+
+
+def test_part_workers_default_is_off():
+    from teledrive.config import COPY_PART_WORKERS
+
+    assert COPY_PART_WORKERS == 1

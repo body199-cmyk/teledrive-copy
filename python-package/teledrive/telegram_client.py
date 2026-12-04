@@ -13,6 +13,7 @@ from .config import (
     PARALLEL_DOWNLOAD_WINDOW_CHUNKS,
     TELEGRAM_SESSION,
     TG_INFLIGHT_REQUESTS,
+    COPY_PART_WORKERS,
 )
 from .logging_config import get_logger
 from .telegram_request_pool import TelegramRequestPool
@@ -952,6 +953,86 @@ class TelegramService:
                 _log.warning("send_file rejected workers=%s; single stream", workers)
         return await self.client.send_file(chat, file_path, **kwargs)
 
+    async def upload_parts_parallel(
+        self,
+        file_path: str,
+        part_workers: int,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+    ):
+        """Upload one big file's parts concurrently; return the same handle
+        ``upload_file`` returns (InputFileBig), or None for a file too small to
+        be a big upload (the caller then uses the stock path).
+
+        Same file id and part numbering as Telethon's own loop; only the order
+        parts are sent in differs. Nothing is posted here.
+        """
+        import os as _os
+        from telethon.helpers import generate_random_long
+        from telethon.tl import functions, types
+
+        assert self.client
+        size = _os.path.getsize(file_path)
+        if size <= 10 * 1024 * 1024:
+            return None
+        part_size = 512 * 1024
+        part_count = (size + part_size - 1) // part_size
+        file_id = generate_random_long()
+        pending: "asyncio.Queue[int]" = asyncio.Queue()
+        for index in range(part_count):
+            pending.put_nowait(index)
+        sent = 0
+        fd = _os.open(file_path, _os.O_RDONLY)
+
+        async def send_part(index: int) -> None:
+            nonlocal sent
+            data = await asyncio.to_thread(_os.pread, fd, part_size, index * part_size)
+            last: Optional[BaseException] = None
+            for attempt in range(4):
+                try:
+                    ok = await self.client(
+                        functions.upload.SaveBigFilePartRequest(file_id, index, part_count, data)
+                    )
+                    if not ok:
+                        raise RuntimeError(f"Failed to upload file part {index}.")
+                    sent += len(data)
+                    if progress_callback is not None:
+                        result = progress_callback(sent, size)
+                        if asyncio.iscoroutine(result):
+                            await result
+                    return
+                except Exception as exc:
+                    seconds = getattr(exc, "seconds", None)
+                    if type(exc).__name__ == "FloodWaitError" and seconds:
+                        await asyncio.sleep(min(int(seconds), 600) + 1)
+                        last = exc
+                        continue
+                    if attempt >= 3 or not isinstance(exc, (ConnectionError, TimeoutError, RuntimeError, OSError)):
+                        raise
+                    last = exc
+                    await asyncio.sleep(1 + attempt)
+            if last is not None:
+                raise last
+
+        async def worker() -> None:
+            while True:
+                try:
+                    index = pending.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                await send_part(index)
+
+        tasks = [asyncio.create_task(worker()) for _ in range(max(1, min(int(part_workers), part_count)))]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            _os.close(fd)
+        return types.InputFileBig(file_id, part_count, _os.path.basename(file_path))
+
     async def upload_bytes(
         self,
         file_path: str,
@@ -965,6 +1046,12 @@ class TelegramService:
         the half that runs many-at-once.
         """
         assert self.client
+        if COPY_PART_WORKERS > 1:
+            handle = await self.upload_parts_parallel(
+                file_path, COPY_PART_WORKERS, progress_callback
+            )
+            if handle is not None:
+                return handle
         kwargs: dict[str, Any] = {"part_size_kb": 512}
         if progress_callback is not None:
             kwargs["progress_callback"] = progress_callback
