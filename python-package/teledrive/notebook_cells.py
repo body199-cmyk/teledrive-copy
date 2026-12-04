@@ -133,16 +133,16 @@ import hashlib, json, os, pathlib, sys, tempfile, urllib.request, zipfile
 
 PKG_RELEASE_TAG = "pkg-2026.08.09-m15t07"
 PKG_RELEASE_BASE = (
-    "https://github.com/body199-cmyk/drive-buddy-3579bf74"
+    "https://github.com/body199-cmyk/teledrive-copy"
     "/releases/download/" + PKG_RELEASE_TAG + "/"
 )
 PKG_MANIFEST_URL = PKG_RELEASE_BASE + "teledrive_manifest.json"
 PKG_LATEST_API_URL = (
-    "https://api.github.com/repos/body199-cmyk/drive-buddy-3579bf74"
+    "https://api.github.com/repos/body199-cmyk/teledrive-copy"
     "/releases/latest"
 )
 PKG_LATEST_PAGE_URL = (
-    "https://github.com/body199-cmyk/drive-buddy-3579bf74"
+    "https://github.com/body199-cmyk/teledrive-copy"
     "/releases/latest"
 )
 _PKG_TAG_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
@@ -208,7 +208,7 @@ def _pkg_load_manifest(fetch, manifest_url):
 
 def _pkg_release_base(tag):
     return (
-        "https://github.com/body199-cmyk/drive-buddy-3579bf74"
+        "https://github.com/body199-cmyk/teledrive-copy"
         "/releases/download/" + tag + "/"
     )
 
@@ -763,7 +763,7 @@ def _td_get(url):
     })
     return _td_urllib.urlopen(request, timeout=90)
 
-_api = "https://api.github.com/repos/body199-cmyk/drive-buddy-3579bf74"
+_api = "https://api.github.com/repos/body199-cmyk/teledrive-copy"
 with _td_get(_api + "/commits/main") as _resp:
     _sha = _td_jsonlib.load(_resp)["sha"]
 if len(_sha) != 40 or any(c not in "0123456789abcdef" for c in _sha):
@@ -772,7 +772,7 @@ if len(_sha) != 40 or any(c not in "0123456789abcdef" for c in _sha):
 # triggering another workflow (GitHub Actions GITHUB_TOKEN recursion protection).
 # Requiring a successful workflow on that exact commit deadlocks every Colab user.
 # Instead use the live main SHA and validate archive paths, size and compilation.
-with _td_get("https://github.com/body199-cmyk/drive-buddy-3579bf74/archive/" + _sha + ".zip") as _resp:
+with _td_get("https://github.com/body199-cmyk/teledrive-copy/archive/" + _sha + ".zip") as _resp:
     _data = _resp.read(64 * 1024 * 1024 + 1)
 if len(_data) > 64 * 1024 * 1024:
     raise RuntimeError("Source archive too large")
@@ -783,7 +783,7 @@ with _td_tempfile.TemporaryDirectory(prefix="teledrive_main_") as _temp:
     _src = _td_pathlib.Path(_temp) / "teledrive"
     _src.mkdir()
     with _td_zipfile.ZipFile(_td_io.BytesIO(_data)) as _archive:
-        _prefix = "drive-buddy-3579bf74-" + _sha + "/python-package/teledrive/"
+        _prefix = "teledrive-copy-" + _sha + "/python-package/teledrive/"
         _found = False
         for _entry in _archive.infolist():
             if not _entry.filename.startswith(_prefix) or _entry.is_dir():
@@ -1478,6 +1478,7 @@ FRIENDLY_TITLES: tuple[str, ...] = (
     "⚙️ الخطوة 2 — تجهيز النظام وقاعدة البيانات | Bootstrap System",
     "🔐 الخطوة 3 — ربط Google Drive و Telegram | Connect Accounts",
     "🚀 الخطوة 4 — تشغيل واجهة TeleDrive | Launch App",
+    "↔️ الخطوة 5 — النسخ إلى قناة تيليجرام | Copy to a Channel",
     "⚡ خطوة الربط التلقائي — فتح لوحة Vercel | One-click handoff",
     "📋 الخطوة 6 — تقرير الجلسة (اختياري) | Session Report (optional)",
     "✅ الخطوة 7 — فحص النظام (اختياري) | Health Check (optional)",
@@ -1502,11 +1503,54 @@ def _wrap_with_friendly_title(code: str, friendly_title: str) -> str:
     return _title_line(friendly_title) + code
 
 
+CELL_COPY = """# ==== Cell 5: channel copy - resume after a drop, headless progress, watchdog ====
+# Nothing here asks a question. If a Colab disconnect interrupted a copy, this
+# resumes it from the destination's real state: rows that already landed are
+# adopted, never posted twice. Then it prints the one line you can read without
+# any dashboard - done/total per destination and the next source message id.
+import threading
+import time as _copy_time
+
+try:
+    _copy_state = ctx.channel_copy.auto_resume()
+    print("copy auto-resume:", _copy_state.get("resumed"), _copy_state.get("reason", ""))
+except Exception as _copy_error:
+    _copy_state = {"resumed": False, "reason": type(_copy_error).__name__}
+    print("copy auto-resume failed:", _copy_state["reason"])
+
+print(ctx.channel_copy.status_line())
+
+
+def _copy_watchdog(stop_event, every_seconds=180):
+    \"\"\"Restart a copy that went silent; print a line only when it changes.\"\"\"
+    last = ""
+    while not stop_event.is_set():
+        try:
+            report = ctx.channel_copy.supervise_once()
+            line = report.get("status_line") or ctx.channel_copy.status_line()
+            if line != last:
+                print("[copy]", report.get("state"), "|", line, flush=True)
+                last = line
+        except Exception as error:  # a watchdog must never kill the notebook
+            print("[copy] watchdog error:", type(error).__name__, flush=True)
+        stop_event.wait(every_seconds)
+
+
+_previous_stop = globals().get("_copy_stop")
+if _previous_stop is not None:
+    _previous_stop.set()
+_copy_stop = threading.Event()
+threading.Thread(target=_copy_watchdog, args=(_copy_stop,), daemon=True).start()
+print("copy watchdog: checking every 3 minutes; keep this VM alive to keep copying")
+"""
+
+
 CELLS: tuple[dict[str, str], ...] = (
     {"title": "Verify/update the package, restore and install pinned dependencies", "code": CELL_1},
     {"title": "Bootstrap directories, logging, SQLite migrations and WAL", "code": CELL_2},
     {"title": "Telegram credentials (Colab Secrets or hidden) and native Drive auth", "code": CELL_3},
     {"title": "Inject into the one context and launch the UI (share=False)", "code": CELL_4},
+    {"title": "Channel copy: resume after a drop, headless progress, watchdog", "code": CELL_COPY},
     {"title": "Optional Vercel one-click handoff tunnel (experimental)", "code": CELL_4B_VERCEL_HANDOFF},
     {"title": "Redacted handoff snapshot", "code": CELL_5},
     {"title": "Run the packaged test suite", "code": CELL_6},
@@ -1543,7 +1587,7 @@ def hardcoded_pins_in_cells() -> list[str]:
     return found
 
 
-REQUIRED_CELL_COUNT = 7
+REQUIRED_CELL_COUNT = 8
 OPTIONAL_CELL_COUNT = 4
 TOTAL_CELL_COUNT = REQUIRED_CELL_COUNT + OPTIONAL_CELL_COUNT
 

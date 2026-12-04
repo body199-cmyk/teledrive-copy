@@ -56,10 +56,14 @@ jobs:
       # automatically-provided GITHUB_TOKEN, which `permissions: contents: write`
       # above scopes to release-creating access.
       GH_TOKEN: ${{ github.token }}
-      PINNED_SHA: 10b5d3b1b74542b2388983a2cc582c4906154982
+      # The commit this release was built from. It is the commit the run is
+      # executing on, not a hand-copied hash: a pinned literal here would
+      # have to contain its own commit id, and any edit to this file would
+      # silently invalidate it.
+      PINNED_SHA: ${{ github.sha }}
       RELEASE_TAG: pkg-2026.08.09-m15t07
-      EXPECTED_SHA256: 0179970fa0037788a1e24812d50ebac00fbdd0baad46ff06977c4ed271b598ce
-      EXPECTED_SIZE: 188695
+      EXPECTED_SHA256: 0d7215535b790b42c77b0fcecb1fb8cd09bc7dda093a647951cce62b86353feb
+      EXPECTED_SIZE: 760227
 
     defaults:
       run:
