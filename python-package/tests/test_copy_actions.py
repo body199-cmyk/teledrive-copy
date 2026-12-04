@@ -142,3 +142,71 @@ def test_copy_benchmark_reports_the_measured_throughput(ctx, monkeypatch):
     assert recorder.calls[0][0] == "copy.benchmark"
     assert "1x 1.2 MB/s" in text and "4x 1.41 MB/s" in text
     assert isinstance(rows, list)
+
+
+def test_copy_start_goes_to_the_channel_start_not_the_drive_start(ctx, monkeypatch):
+    """A channel copy must never need a Drive folder (it was the run blocker)."""
+    seen = {}
+
+    def fake_channel_start(destination=None):
+        seen["destination"] = destination
+        return {"status": "running", "started": 3}
+
+    def drive_start(*args, **kwargs):
+        raise AssertionError("copy.start must not use the Drive start path")
+
+    monkeypatch.setattr(ctx.queue_manager, "start_channel_copy", fake_channel_start)
+    monkeypatch.setattr(ctx.queue_manager, "start_selected", drive_start)
+
+    ctx.handlers.h_copy_start()
+
+    assert seen == {"destination": None}
+
+
+def test_start_channel_copy_never_asks_drive_for_a_folder(ctx, monkeypatch):
+    from teledrive import database as db
+    from teledrive.channel_copy import DESTINATION_TELEGRAM
+    from teledrive.models import MediaItem
+
+    db.upsert_item(
+        MediaItem(
+            id="copy-row-1",
+            source_key="-1003722562419:2",
+            chat_id=-1003722562419,
+            message_id=2,
+            original_name="IMMUNOLOGY 1.mp4",
+            safe_name="IMMUNOLOGY 1.mp4",
+            size_bytes=10,
+            state="Pending",
+            destination_kind=DESTINATION_TELEGRAM,
+            destination_chat_id=5615924620,
+            dest_seq=1,
+        )
+    )
+
+    def boom(*args, **kwargs):
+        raise AssertionError("a channel copy must not require a Drive folder")
+
+    monkeypatch.setattr(ctx.drive_folders, "require_selected", boom)
+    seen = {}
+
+    class FakeManager:
+        def reset_run_flags(self):
+            seen["reset"] = True
+
+        def set_scope(self, ids):
+            seen["scope"] = list(ids)
+
+        def set_workers(self, count):
+            seen["workers"] = count
+
+        async def run(self):
+            return None
+
+    monkeypatch.setattr(ctx, "ensure_transfer_manager", lambda folder=None: FakeManager())
+
+    result = ctx.queue_manager.start_channel_copy()
+
+    assert result["started"] == 1
+    assert seen["scope"] == ["copy-row-1"]
+    assert seen["workers"] >= 8

@@ -903,9 +903,16 @@ class ChannelCopyService:
 
     # ---- control -----------------------------------------------------------
 
-    def start(self) -> dict[str, Any]:
-        """Begin every pending copy row, in source order."""
-        return self.ctx.queue_manager.start_selected()
+    def start(self, destination: str = "") -> dict[str, Any]:
+        """Begin every pending copy row, in source order.
+
+        Goes to the channel start, never to the Drive start: a channel copy
+        needs no Drive folder and must not drag the same rows into Drive.
+        """
+        chat_id = 0
+        if str(destination or "").strip():
+            chat_id = int(self._resolve_ref(str(destination).strip()).chat_id)
+        return self.ctx.queue_manager.start_channel_copy(chat_id or None)
 
     def pause(self) -> dict[str, Any]:
         return self.ctx.queue_manager.pause()

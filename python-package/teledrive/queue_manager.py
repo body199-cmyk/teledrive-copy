@@ -164,6 +164,44 @@ class QueueManager:
                 return matched
         return list(self.pending())
 
+    def start_channel_copy(self, destination_chat_id=None) -> dict:
+        """Start the channel-copy rows WITHOUT touching Drive.
+
+        A copy into a Telegram channel never sends a byte to Drive, so it must
+        not go through start_selected(): that is the Telegram-to-Drive start, it
+        asks drive_folders for a selected folder, and with a folder selected it
+        would start a Drive download of the very rows this is supposed to post
+        into the channel.
+        """
+        from .channel_copy import DESTINATION_TELEGRAM
+        from .config import COPY_UPLOAD_WORKERS
+        from .errors import NothingSelectedError
+
+        ctx = self._require_ctx()
+        if self.running():
+            return {"status": "running", "started": 0}
+        wanted = int(destination_chat_id) if destination_chat_id else None
+        items = [
+            i
+            for i in self.pending()
+            if str(getattr(i, "destination_kind", "")) == DESTINATION_TELEGRAM
+            and (wanted is None or int(i.destination_chat_id or 0) == wanted)
+        ]
+        if not items:
+            self._status = "idle"
+            raise NothingSelectedError("no pending copy rows to post")
+        manager = ctx.ensure_transfer_manager(None)
+        manager.reset_run_flags()
+        manager.set_scope([i.id for i in items])
+        # Parallel FILES, not parallel streams inside one file: that is where
+        # the measured throughput comes from (0.72 MB/s one stream, 5.24 at 8).
+        manager.set_workers(max(int(ctx.config.concurrency_value() or 1), COPY_UPLOAD_WORKERS))
+        self._future = ctx.aio.submit(manager.run())
+        self._future.add_done_callback(self._on_run_done)
+        self._status = "running"
+        db.add_event("", "copy", "started", {"count": len(items), "destination": wanted or 0})
+        return {"status": "running", "started": len(items), "destination": wanted or 0}
+
     def start_selected(self, item_ids=None) -> dict:
         from .drive_client import DriveService
         from .errors import NothingSelectedError
