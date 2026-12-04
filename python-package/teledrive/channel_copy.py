@@ -591,6 +591,82 @@ class ChannelCopyService:
             "total_source_files": seq,
         }
 
+    def enqueue_selection(
+        self, item_ids: Iterable[str], destination: str
+    ) -> dict[str, Any]:
+        """Queue the ANALYZE & SELECT selection into a Telegram channel.
+
+        The selection screen already produced exactly the files he wants; this
+        turns THOSE rows into channel rows, so the destination is a choice on
+        the screen he already uses instead of a second workflow. Rows stay keyed
+        on (destination, source chat, source message id): queuing the same
+        selection twice adds nothing.
+        """
+        dest_ref = self._resolve_ref(destination)
+        if not dest_ref.can_post:
+            raise TeleDriveError(
+                "the signed-in account cannot post in the destination channel",
+                "err.channel_no_post",
+            )
+        wanted = [str(i) for i in item_ids if str(i)]
+        if not wanted:
+            raise TeleDriveError("no files selected", "err.nothing_selected")
+        rows = db.items_for_destination(dest_ref.chat_id)
+        existing = {(int(row.chat_id), int(row.message_id)) for row in rows}
+        seq = max([int(row.dest_seq or 0) for row in rows] or [0])
+        items: list[MediaItem] = []
+        skipped = 0
+        for item_id in wanted:
+            source_item = db.get_item(item_id)
+            if source_item is None or not int(source_item.message_id or 0):
+                continue
+            pair = (int(source_item.chat_id), int(source_item.message_id))
+            if pair in existing:
+                skipped += 1
+                continue
+            seq += 1
+            existing.add(pair)
+            label = source_item.original_name or source_item.safe_name or f"{pair[0]}_{pair[1]}"
+            items.append(
+                MediaItem(
+                    id=new_id(),
+                    source_key=source_key(pair[0], pair[1]),
+                    chat_id=pair[0],
+                    chat_title=source_item.chat_title,
+                    message_id=pair[1],
+                    file_unique_id=source_item.file_unique_id,
+                    original_name=label,
+                    safe_name=sanitize_filename(label),
+                    media_type=source_item.media_type,
+                    extension=source_item.extension,
+                    size_bytes=int(source_item.size_bytes or 0),
+                    message_date=source_item.message_date,
+                    priority=seq,
+                    destination_kind=DESTINATION_TELEGRAM,
+                    destination_chat_id=dest_ref.chat_id,
+                    destination_title=dest_ref.title,
+                    dest_seq=seq,
+                )
+            )
+        if items:
+            self.ctx.queue_manager.bulk_enqueue(items)
+            db.add_event(
+                "",
+                "copy",
+                "enqueued selection",
+                {
+                    "destination": dest_ref.chat_id,
+                    "count": len(items),
+                    "skipped_existing": skipped,
+                },
+            )
+        return {
+            "enqueued": len(items),
+            "skipped_existing": skipped,
+            "selected": len(wanted),
+            "destination": dest_ref.as_dict(),
+        }
+
     def seed_done(
         self,
         source: str,

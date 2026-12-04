@@ -210,3 +210,51 @@ def test_start_channel_copy_never_asks_drive_for_a_folder(ctx, monkeypatch):
     assert result["started"] == 1
     assert seen["scope"] == ["copy-row-1"]
     assert seen["workers"] >= 8
+
+
+def test_copy_enqueue_selected_queues_the_analyze_selection(ctx, monkeypatch):
+    """The destination is a choice on the analyze screen, not a second flow."""
+    ctx.selection.selected_ids = {"row-a", "row-b"}
+    recorder = _wire(ctx, monkeypatch, {"copy.enqueue_selected": {"enqueued": 2, "skipped_existing": 0}})
+
+    ctx.handlers.h_copy_enqueue_selected("5865703163")
+
+    action_id, args = recorder.calls[0]
+    assert action_id == "copy.enqueue_selected"
+    assert args == (["row-a", "row-b"], "5865703163")
+
+
+def test_enqueue_selection_makes_channel_rows_only_for_the_selection(ctx, monkeypatch):
+    from types import SimpleNamespace
+
+    from teledrive import database as db
+    from teledrive.channel_copy import DESTINATION_TELEGRAM, ChannelCopyService
+    from teledrive.models import MediaItem
+
+    for name, mid in (("a.mp4", 11), ("b.mp4", 12), ("c.mp4", 13)):
+        db.upsert_item(
+            MediaItem(
+                id=f"row-{mid}",
+                source_key=f"-1003722562419:{mid}",
+                chat_id=-1003722562419,
+                message_id=mid,
+                original_name=name,
+                safe_name=name,
+                size_bytes=100,
+                state="Pending",
+            )
+        )
+
+    service = ChannelCopyService(ctx)
+    ref = SimpleNamespace(chat_id=5865703163, title="Dr Allam", can_post=True, as_dict=lambda: {})
+    monkeypatch.setattr(service, "_resolve_ref", lambda value: ref)
+
+    first = service.enqueue_selection(["row-11", "row-12"], "5865703163")
+    second = service.enqueue_selection(["row-11", "row-12", "row-13"], "5865703163")
+
+    assert first == {**first, "enqueued": 2, "skipped_existing": 0}
+    assert second["enqueued"] == 1 and second["skipped_existing"] == 2
+    rows = db.items_for_destination(5865703163)
+    assert sorted(int(row.message_id) for row in rows) == [11, 12, 13]
+    assert {row.destination_kind for row in rows} == {DESTINATION_TELEGRAM}
+    assert sorted(int(row.dest_seq) for row in rows) == [1, 2, 3]

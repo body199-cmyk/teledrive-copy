@@ -729,6 +729,16 @@ def _step_queue(ctx, binder, seed, lang, show, flow_text) -> dict[str, Any]:
     # DOC-39 §4: the Drive target panel lives HERE too — the same single source
     # of truth as connection/settings.
     folder_picker = _render_folder_picker(ctx, binder, "transfer", t("common.language"), open=True)
+    # The destination is a CHOICE on the screen he already uses: Google Drive
+    # (the folder picker above) or a Telegram channel picked or typed here. The
+    # same selection, the same queue table, no second workflow.
+    with gr.Row():
+        copy_destination = gr.Dropdown(
+            choices=list(seed.get("copy_channels") or []),
+            value=None, allow_custom_value=True,
+            label=t("copy.destination_channel"), scale=3,
+        )
+        copy_queue_btn = binder.button(gr, "copy.enqueue_selected", variant="secondary", scale=1)
     gr.Markdown(f"### {t('transfer.controls')}", elem_classes=["td-section-title"])
     with gr.Row():
         start_btn = binder.button(
@@ -758,6 +768,7 @@ def _step_queue(ctx, binder, seed, lang, show, flow_text) -> dict[str, Any]:
     return {
         "enqueue_btn": enqueue_btn, "queue_hint": queue_hint,
         "folder_picker": folder_picker,
+        "copy_destination": copy_destination, "copy_queue_btn": copy_queue_btn,
         "start_btn": start_btn, "pause_btn": pause_btn, "resume_btn": resume_btn,
         "stop_btn": stop_btn, "queue_status": queue_status,
         "queue_table": queue_table, "concurrency_chip": concurrency_chip,
@@ -1086,6 +1097,10 @@ def _bind_actions(
 
     # Transfers — outputs: (queue_status, queue_table).
     q_out = [queue["queue_status"], queue["queue_table"]]
+    # Destination choice: queue the SAME selection into a Telegram channel.
+    binder.wire(queue["copy_queue_btn"], "copy.enqueue_selected",
+                [queue["copy_destination"]],
+                [queue["queue_status"], queue["queue_table"]])
     # M31: do not attach a global Gradio Timer here. It fires queue and
     # dashboard events even while the app is idle, competing with the embedded
     # React heartbeat and making the whole page appear to refresh/freeze.

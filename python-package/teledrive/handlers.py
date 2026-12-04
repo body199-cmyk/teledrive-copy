@@ -340,6 +340,16 @@ class Handlers:
         )
         return status_ok(text), self._copy_rows()
 
+    @action("copy.enqueue_selected")
+    def h_copy_enqueue_selected(self, destination: str = ""):
+        """Queue what ANALYZE & SELECT has selected into a Telegram channel."""
+        selected = sorted(getattr(self.ctx.selection, "selected_ids", set()) or set())
+        result = self.call("copy.enqueue_selected", selected, str(destination or "").strip())
+        text = t("copy.enqueued").format(
+            n=result.get("enqueued", 0), skipped=result.get("skipped_existing", 0)
+        )
+        return status_ok(text), self._copy_rows()
+
     @action("copy.start")
     def h_copy_start(self):
         self.call("copy.start")

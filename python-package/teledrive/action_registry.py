@@ -645,6 +645,16 @@ ACTION_SPECS: tuple[ActionSpec, ...] = (
         proof_test="tests/test_copy_actions.py::test_copy_enqueue_creates_rows_keyed_on_the_source_message",
     ),
     ActionSpec(
+        action_id="copy.enqueue_selected",
+        handler_name="h_copy_enqueue_selected",
+        service_path="channel_copy.enqueue_selection",
+        label_key="btn.copy_enqueue_selected",
+        section="copy",
+        implemented=True,
+        tested=True,
+        proof_test="tests/test_copy_actions.py::test_copy_enqueue_selected_queues_the_analyze_selection",
+    ),
+    ActionSpec(
         action_id="copy.start",
         handler_name="h_copy_start",
         service_path="channel_copy.start",
