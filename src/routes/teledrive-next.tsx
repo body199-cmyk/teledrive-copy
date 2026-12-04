@@ -143,9 +143,7 @@ function NextDashboardPage() {
         setBridge(candidate);
       } catch (error) {
         candidate?.disconnect();
-        setConnectionError(
-          error instanceof Error ? error.message : "تعذّر إعادة الاتصال بـ Colab.",
-        );
+        setConnectionError(error instanceof Error ? error.message : "تعذّر إعادة الاتصال بـ Colab.");
       } finally {
         setConnecting(false);
       }

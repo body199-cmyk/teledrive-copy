@@ -1104,14 +1104,22 @@ function ChannelCopySection({
           className="td-input"
           value={source}
           dir="ltr"
-          placeholder={localize(language, "قناة المصدر: رابط أو معرّف", "Source channel: link or id")}
+          placeholder={localize(
+            language,
+            "قناة المصدر: رابط أو معرّف",
+            "Source channel: link or id",
+          )}
           onChange={(event) => setSource(event.target.value)}
         />
         <input
           className="td-input"
           value={destination}
           dir="ltr"
-          placeholder={localize(language, "قناة الوجهة: رابط أو معرّف", "Destination channel: link or id")}
+          placeholder={localize(
+            language,
+            "قناة الوجهة: رابط أو معرّف",
+            "Destination channel: link or id",
+          )}
           onChange={(event) => setDestination(event.target.value)}
         />
         <ActionButton
