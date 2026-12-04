@@ -74,6 +74,19 @@ def classify(exc: BaseException) -> ClassifiedError:
             raw=str(exc),
         )
 
+    # A cold entity cache is not a permission problem: the next attempt warms
+    # the dialogs and resolves. Bounded by the normal retry limit.
+    if "privatechannelunresolvederror" in text:
+        return ClassifiedError(
+            code="TG_ENTITY_UNRESOLVED",
+            category="transient",
+            user_message_key="err.private_channel_unresolved",
+            is_transient=True,
+            retryable=True,
+            suggested_action="retry_after_dialog_warm",
+            raw=str(exc),
+        )
+
     for m in REAUTH_MARKERS:
         if m in text:
             return ClassifiedError(

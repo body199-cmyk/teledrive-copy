@@ -343,6 +343,9 @@ class TransferManager:
             with self._run_lock:
                 self._run_active = False
 
+    #: Times a finished row set back to Pending is claimed again in one run.
+    MAX_RECLAIMS = 5
+
     async def _run_once(self) -> None:
         """Drain the queue: keep picking up newly enqueued work until empty.
 
@@ -350,12 +353,22 @@ class TransferManager:
         flight are picked up on the next drain tick.
         """
         seen: set[str] = set()
+        task_by_id: dict[str, asyncio.Task] = {}
+        reclaims: dict[str, int] = {}
         tasks: list[asyncio.Task] = []
         self._tasks = tasks
         total_items = 0
         total_bytes = 0
 
         while not self._stop.is_set():
+            # A row set back to Pending after its worker finished (operator reset,
+            # retry) is claimable again; rows with a live worker stay excluded.
+            # Capped, so a worker that returns without finishing a row cannot spin.
+            for done_id in [i for i, t in task_by_id.items() if t.done()]:
+                task_by_id.pop(done_id, None)
+                reclaims[done_id] = reclaims.get(done_id, 0) + 1
+                if reclaims[done_id] <= self.MAX_RECLAIMS:
+                    seen.discard(done_id)
             batch = self._claimable(seen)
             if batch:
                 for item in batch:
@@ -366,7 +379,10 @@ class TransferManager:
                 set_batch_size = getattr(self.telegram, "set_batch_file_count", None)
                 if callable(set_batch_size):
                     set_batch_size(total_items)
-                tasks.extend(asyncio.create_task(self._process(i)) for i in batch)
+                for i in batch:
+                    task = asyncio.create_task(self._process(i))
+                    task_by_id[i.id] = task
+                    tasks.append(task)
 
             active = [t for t in tasks if not t.done()]
             if active:

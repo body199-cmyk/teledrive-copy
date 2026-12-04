@@ -261,12 +261,13 @@ def test_scan_resolves_peer_uses_it_and_stores_marked_channel_id():
     assert items[0].chat_id == -1001234567890
 
 
-def test_unresolved_private_peer_is_permanent_and_not_swallowed():
+def test_unresolved_private_peer_is_retryable_and_not_swallowed():
     error = PrivateChannelUnresolvedError("no access to this Telegram chat")
     classified = classify(error)
     assert error.message_key == "err.private_channel_unresolved"
-    assert classified.category == "permanent"
-    assert classified.retryable is False
+    assert classified.category == "transient"
+    assert classified.retryable is True
+    assert classified.is_transient is True
 
     class _Broken:
         async def resolve_entity(self, chat):
@@ -477,3 +478,51 @@ def test_large_partial_offset_is_aligned_to_the_512k_request_size(tmp_path):
     assert service.client.offset == 512 * 1024
     assert service.client.request_size == 512 * 1024
     assert path.read_bytes() == b"x" * (512 * 1024) + b"tail"
+
+
+def test_concurrent_workers_wait_for_one_dialog_warm_instead_of_failing():
+    class _SlowClient:
+        def __init__(self):
+            self.warmed = False
+            self.dialog_reads = 0
+
+        async def get_input_entity(self, chat):
+            if not self.warmed:
+                raise ValueError("cold cache")
+            return "input-peer"
+
+        async def iter_dialogs(self, limit):
+            self.dialog_reads += 1
+            await asyncio.sleep(0.05)
+            self.warmed = True
+            yield object()
+
+    service = object.__new__(TelegramService)
+    service.client = _SlowClient()
+    service._entity_cache_warmed = False
+
+    async def run():
+        return await asyncio.gather(*(service.resolve_entity(-1001) for _ in range(8)))
+
+    assert asyncio.run(run()) == ["input-peer"] * 8
+    assert service.client.dialog_reads == 1
+
+
+def test_a_row_set_back_to_pending_is_claimed_again_by_a_running_run():
+    queue = QueueManager()
+    item = _item(queue, "reset-row")
+    runs = []
+
+    class _Manager(TransferManager):
+        async def _process(self, it):
+            runs.append(it.id)
+            if len(runs) == 1:
+                queue.force_state(it.id, "Failed")
+                queue.force_state(it.id, "Pending")
+            elif len(runs) < 50:
+                queue.force_state(it.id, "Pending")  # worker that never finishes
+
+    manager = _Manager(object(), None, "folder", queue=queue)
+    manager.DRAIN_INTERVAL = 0.01
+    asyncio.run(manager._run_once())
+    assert runs == [item.id] * (1 + _Manager.MAX_RECLAIMS)

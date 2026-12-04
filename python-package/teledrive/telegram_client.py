@@ -61,6 +61,8 @@ def crypto_backend() -> str:
 class TelegramService:
     #: A bounded, one-shot dialog read fills Telethon's local entity cache.
     ENTITY_CACHE_WARM_LIMIT = 200
+    #: Minimum seconds between dialog warms (a retry may warm again after this).
+    ENTITY_WARM_COOLDOWN = 20.0
     #: Telethon download offsets must align to this boundary.
     DOWNLOAD_ALIGN = 4096
 
@@ -73,6 +75,8 @@ class TelegramService:
         self.client: Optional[TelegramClient] = None
         self._connected = False
         self._entity_cache_warmed = False
+        self._warm_lock: Optional[asyncio.Lock] = None
+        self._last_warm_at = 0.0
         # The whole context shares one Telegram client. Cap outstanding media
         # requests globally even when several queue workers are active.
         # M45-T01: the cap is TG_INFLIGHT_REQUESTS (not the per-file stream
@@ -360,15 +364,23 @@ class TelegramService:
             return await self.client.get_input_entity(chat)
         except ValueError as first:
             _log.info("entity cache miss (%s); warming dialogs once", type(first).__name__)
-        if not self._entity_cache_warmed:
-            self._entity_cache_warmed = True
-            try:
-                async for _dialog in self.client.iter_dialogs(
-                    limit=self.ENTITY_CACHE_WARM_LIMIT
-                ):
-                    pass
-            except Exception as warm_exc:  # best effort; final resolution decides
-                _log.warning("dialog warm failed: %s", type(warm_exc).__name__)
+        # One warm at a time. Concurrent workers used to see the flag already set
+        # and fail at once while the first worker's dialog read was still running;
+        # now they wait for it. A later retry may warm again after a cooldown.
+        if getattr(self, "_warm_lock", None) is None:
+            self._warm_lock = asyncio.Lock()
+        async with self._warm_lock:
+            now = time.monotonic()
+            if not self._entity_cache_warmed or now - getattr(self, "_last_warm_at", 0.0) >= self.ENTITY_WARM_COOLDOWN:
+                self._entity_cache_warmed = True
+                try:
+                    async for _dialog in self.client.iter_dialogs(
+                        limit=self.ENTITY_CACHE_WARM_LIMIT
+                    ):
+                        pass
+                except Exception as warm_exc:  # best effort; final resolution decides
+                    _log.warning("dialog warm failed: %s", type(warm_exc).__name__)
+                self._last_warm_at = time.monotonic()
         try:
             return await self.client.get_input_entity(chat)
         except ValueError as second:
