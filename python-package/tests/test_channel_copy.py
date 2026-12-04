@@ -618,3 +618,14 @@ def test_seeding_a_row_as_done_stops_it_being_copied_again(monkeypatch):
     assert int(seeded_row.destination_message_id) == 8
     # Seeding the same one twice is refused rather than duplicated.
     assert service.seed_done(5615924620, 5615924620, 2, 8)["seeded"] is False
+
+
+def test_the_gate_starts_at_the_lowest_unfinished_position():
+    """An adopted lecture with no position must not strand the ordered poster."""
+    db.upsert_item(_row(2, 0, state="Uploaded", dest_message_id=8, name="IMMUNOLOGY 1.mp4"))
+    db.upsert_item(_row(3, 2, state="Downloaded", name="IMMUNOLOGY 2.mp4"))
+    assert next_sequence(5615924620) == 2
+
+
+def test_an_empty_destination_starts_at_one():
+    assert next_sequence(5615924620) == 1

@@ -941,6 +941,10 @@ class TransferManager:
                 # in source order, and posting a staged file is fast.
                 if not staged or service.staged_is_stale(staged):
                     self._queue.transition(item.id, "Uploading")
+                    # Keep THIS object honest: the upload progress callback
+                    # persists it, and a stale state here would write the row
+                    # back as "Downloaded" and hide the upload from the panel.
+                    item.state = "Uploading"
                     staged = await self._stage_channel_item(item, service, actual)
                 await gate.wait_turn(int(item.dest_seq or 1))
                 await self._run_channel_upload(item, staged, actual)

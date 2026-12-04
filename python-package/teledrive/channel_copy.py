@@ -278,14 +278,28 @@ def next_sequence(destination_chat_id: int) -> int:
     counts as consumed, so the gate starts where the destination really is.
     """
     placeholders = ",".join("?" for _ in TERMINAL_COPY_STATES)
-    query = (
-        "SELECT COALESCE(MAX(dest_seq), 0) AS seq FROM media_items "
-        "WHERE destination_kind = ? AND destination_chat_id = ? "
-        f"AND state IN ({placeholders})"
-    )
     params: list[Any] = [DESTINATION_TELEGRAM, int(destination_chat_id), *TERMINAL_COPY_STATES]
     with db.cursor() as cursor:
-        row = cursor.execute(query, params).fetchone()
+        # The LOWEST unfinished position, not one past the highest finished one.
+        # A row recorded as done with a position that disagrees with its
+        # neighbours (an adopted lecture seeded with dest_seq 0) would otherwise
+        # leave the gate waiting for a number that no row owns: every file
+        # downloads, nothing posts, and the run still looks alive.
+        row = cursor.execute(
+            "SELECT MIN(dest_seq) AS seq FROM media_items "
+            "WHERE destination_kind = ? AND destination_chat_id = ? "
+            f"AND dest_seq > 0 AND state NOT IN ({placeholders})",
+            params,
+        ).fetchone()
+        lowest = _row_int(row["seq"] if row is not None else 0, 0)
+        if lowest > 0:
+            return lowest
+        row = cursor.execute(
+            "SELECT COALESCE(MAX(dest_seq), 0) AS seq FROM media_items "
+            "WHERE destination_kind = ? AND destination_chat_id = ? "
+            f"AND state IN ({placeholders})",
+            params,
+        ).fetchone()
     return _row_int(row["seq"] if row is not None else 0, 0) + 1
 
 
