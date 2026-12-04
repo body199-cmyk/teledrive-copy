@@ -35,6 +35,7 @@ from . import database as db
 from .channel_index import IndexEntry, build_index_parts, publish_index
 from .config import (
     COPY_DEDUPE_SCAN,
+    COPY_KEEP_ORDER,
     COPY_INDEX_REFRESH_EVERY,
     COPY_INDEX_REFRESH_SECONDS,
     COPY_STAGE_MAX_BYTES,
@@ -219,8 +220,10 @@ class OrderGate:
     one bad file cannot stall a 600-file run; the gap is visible in the index.
     """
 
-    def __init__(self, next_seq: int = 1) -> None:
+    def __init__(self, next_seq: int = 1, ordered: bool = True) -> None:
         self._next = max(1, int(next_seq or 1))
+        #: False: every file posts as soon as it is ready; waits return at once.
+        self.ordered = bool(ordered)
         self._cond: Optional[asyncio.Condition] = None
 
     def _condition(self) -> asyncio.Condition:
@@ -233,6 +236,8 @@ class OrderGate:
         return self._next
 
     async def wait_turn(self, seq: int) -> None:
+        if not self.ordered:
+            return
         cond = self._condition()
         async with cond:
             await cond.wait_for(lambda: self._next >= int(seq))
@@ -244,6 +249,8 @@ class OrderGate:
         hold every slot while waiting on an earlier row that never got one. A
         window anchored on the next position always contains that position.
         """
+        if not self.ordered:
+            return
         cond = self._condition()
         width = max(1, int(width))
         async with cond:
@@ -752,12 +759,12 @@ class ChannelCopyService:
     def gate_for(self, destination_chat_id: int) -> OrderGate:
         gate = self._gates.get(int(destination_chat_id))
         if gate is None:
-            gate = OrderGate(next_sequence(int(destination_chat_id)))
+            gate = OrderGate(next_sequence(int(destination_chat_id)), ordered=COPY_KEEP_ORDER)
             self._gates[int(destination_chat_id)] = gate
         return gate
 
     def reset_gate(self, destination_chat_id: int) -> OrderGate:
-        gate = OrderGate(next_sequence(int(destination_chat_id)))
+        gate = OrderGate(next_sequence(int(destination_chat_id)), ordered=COPY_KEEP_ORDER)
         self._gates[int(destination_chat_id)] = gate
         return gate
 

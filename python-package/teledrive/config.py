@@ -265,3 +265,9 @@ def redact(text: str) -> str:
         if val and val in out:
             out = out.replace(val, "<redacted>")
     return out
+
+# Channel copy posts each file as soon as it is ready (any order) unless this is
+# set. Set TELEDRIVE_COPY_KEEP_ORDER=1 to restore strict source-order posting.
+COPY_KEEP_ORDER = os.environ.get("TELEDRIVE_COPY_KEEP_ORDER", "0").strip().lower() in (
+    "1", "true", "yes", "on",
+)

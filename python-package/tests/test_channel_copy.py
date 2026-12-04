@@ -481,6 +481,7 @@ def test_a_handle_that_went_stale_while_waiting_is_uploaded_again(tmp_path, monk
 
 
 def test_uploads_finish_out_of_order_while_posts_stay_in_source_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(channel_copy, "COPY_KEEP_ORDER", True)  # strict-order mode
     """The gate must order posts only; uploads run N-wide, not one at a time."""
     client = _PipelineClient(size=24)
     service = _pipeline_service(client)
@@ -923,3 +924,25 @@ def test_next_row_stages_even_when_the_staging_budget_is_full(monkeypatch):
         svc = Svc()
         asyncio.run(manager._stage_channel_item(item, svc, Path("/nonexistent/f")))
         assert bool(waited) is expect_wait
+
+
+def test_unordered_gate_never_waits_and_ordered_gate_still_does():
+    async def scenario():
+        free = channel_copy.OrderGate(next_seq=1, ordered=False)
+        await asyncio.wait_for(free.wait_turn(500), timeout=1)
+        await asyncio.wait_for(free.wait_window(500, 8), timeout=1)
+        strict = channel_copy.OrderGate(next_seq=1, ordered=True)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(strict.wait_turn(5), timeout=0.1)
+
+    asyncio.run(scenario())
+
+
+def test_gates_follow_the_keep_order_setting(monkeypatch):
+    for keep in (False, True):
+        monkeypatch.setattr(channel_copy, "COPY_KEEP_ORDER", keep)
+        service = channel_copy.ChannelCopyService.__new__(channel_copy.ChannelCopyService)
+        service._gates = {}
+        monkeypatch.setattr(channel_copy, "next_sequence", lambda _c: 1)
+        assert service.gate_for(77).ordered is keep
+        assert service.reset_gate(77).ordered is keep

@@ -477,8 +477,22 @@ class TransferManager:
             # Ordered window, not a slot pool: the next row to post is always
             # inside it, so later rows can never starve it of an upload slot.
             service = self.channel_copy
-            if service is not None:
-                await service.gate_for(int(item.destination_chat_id or 0)).wait_window(
+            gate = (
+                service.gate_for(int(item.destination_chat_id or 0))
+                if service is not None else None
+            )
+            if gate is not None and not gate.ordered:
+                # Any-order posting: nothing waits on order, so a plain slot
+                # pool bounds how many files are in flight and cannot deadlock.
+                slot = self._copy_buffer()
+                await slot.acquire()
+                try:
+                    await self._upload_stage(item)
+                finally:
+                    slot.release()
+                return
+            if gate is not None:
+                await gate.wait_window(
                     int(item.dest_seq or 1), max(1, COPY_MAX_PENDING_FILES)
                 )
             await self._upload_stage(item)
