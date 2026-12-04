@@ -1061,6 +1061,156 @@ function AnalyzeSection({
   );
 }
 
+function ChannelCopySection({
+  language,
+  live,
+  pendingActions,
+  run,
+}: {
+  language: BridgeLanguage;
+  live: boolean;
+  pendingActions: ReadonlySet<string>;
+  run: RunAction;
+}) {
+  const [source, setSource] = useState("");
+  const [destination, setDestination] = useState("");
+  const [notice, setNotice] = useState("");
+  // The engine's answer is the only number shown: the bridge returns the
+  // status text the copy service produced, never a client-side guess.
+  const call = async (actionId: string, payload: Record<string, unknown> = {}) => {
+    const response = await run<{ copy?: { status?: string } }>(actionId, payload);
+    const status = response?.data?.copy?.status;
+    if (typeof status === "string" && status) {
+      setNotice(status);
+    } else if (response?.message) {
+      setNotice(response.message);
+    }
+  };
+  const pair = { source, destination };
+  return (
+    <section className="td-card td-copy-card" aria-labelledby="copy-title">
+      <SectionTitle
+        titleId="copy-title"
+        eyebrow="CHANNEL COPY"
+        title={localize(language, "النسخ إلى قناة", "Copy to a channel")}
+        description={localize(
+          language,
+          "انسخ ملفات قناة إلى قناة أخرى: الفيديو يُرسل كفيديو يعمل مباشرة، والملفات بأسمائها الأصلية، وفهرس مثبّت في الأعلى يُحدَّث في الأسفل برابط واحد لكل محاضرة.",
+          "Copy one channel's files into another: video posted as playable video, files under their real names, a pinned index at the top refreshed at the bottom with one link per lecture.",
+        )}
+      />
+      <div className="td-button-row">
+        <input
+          className="td-input"
+          value={source}
+          dir="ltr"
+          placeholder={localize(language, "قناة المصدر: رابط أو معرّف", "Source channel: link or id")}
+          onChange={(event) => setSource(event.target.value)}
+        />
+        <input
+          className="td-input"
+          value={destination}
+          dir="ltr"
+          placeholder={localize(language, "قناة الوجهة: رابط أو معرّف", "Destination channel: link or id")}
+          onChange={(event) => setDestination(event.target.value)}
+        />
+        <ActionButton
+          actionId="copy.list_destinations"
+          pendingActions={pendingActions}
+          live={live}
+          onClick={() => void call("copy.list_destinations")}
+        >
+          {localize(language, "القنوات", "Channels")}
+        </ActionButton>
+      </div>
+      <div className="td-button-row">
+        <ActionButton
+          actionId="copy.plan"
+          pendingActions={pendingActions}
+          live={live}
+          onClick={() => void call("copy.plan", pair)}
+        >
+          {localize(language, "خطة النسخ", "Plan copy")}
+        </ActionButton>
+        <ActionButton
+          actionId="copy.enqueue"
+          pendingActions={pendingActions}
+          live={live}
+          className="td-button td-button-primary"
+          onClick={() => void call("copy.enqueue", pair)}
+        >
+          {localize(language, "تجهيز النسخ", "Queue copy")}
+        </ActionButton>
+        <ActionButton
+          actionId="copy.start"
+          pendingActions={pendingActions}
+          live={live}
+          className="td-button td-button-primary"
+          onClick={() => void call("copy.start")}
+        >
+          <Play size={15} aria-hidden="true" />
+          {localize(language, "ابدأ النسخ", "Start copy")}
+        </ActionButton>
+        <ActionButton
+          actionId="copy.pause"
+          pendingActions={pendingActions}
+          live={live}
+          onClick={() => void call("copy.pause")}
+        >
+          <Pause size={15} aria-hidden="true" />
+          {localize(language, "إيقاف مؤقت", "Pause copy")}
+        </ActionButton>
+        <ActionButton
+          actionId="copy.resume"
+          pendingActions={pendingActions}
+          live={live}
+          onClick={() => void call("copy.resume")}
+        >
+          <RefreshCw size={15} aria-hidden="true" />
+          {localize(language, "استئناف", "Resume copy")}
+        </ActionButton>
+        <ActionButton
+          actionId="copy.stop"
+          pendingActions={pendingActions}
+          live={live}
+          className="td-button td-button-danger"
+          onClick={() => void call("copy.stop")}
+        >
+          <Square size={15} aria-hidden="true" />
+          {localize(language, "إنهاء", "Stop copy")}
+        </ActionButton>
+      </div>
+      <div className="td-button-row">
+        <ActionButton
+          actionId="copy.status"
+          pendingActions={pendingActions}
+          live={live}
+          onClick={() => void call("copy.status")}
+        >
+          {localize(language, "الحالة", "Status")}
+        </ActionButton>
+        <ActionButton
+          actionId="copy.refresh_index"
+          pendingActions={pendingActions}
+          live={live}
+          onClick={() => void call("copy.refresh_index", { destination })}
+        >
+          {localize(language, "تحديث الفهرس", "Refresh index")}
+        </ActionButton>
+        <ActionButton
+          actionId="copy.benchmark"
+          pendingActions={pendingActions}
+          live={live}
+          onClick={() => void call("copy.benchmark")}
+        >
+          {localize(language, "قياس السرعة", "Measure speed")}
+        </ActionButton>
+      </div>
+      {notice ? <p className="td-hint td-copy-notice">{notice}</p> : null}
+    </section>
+  );
+}
+
 function QueueSection({
   state,
   language,
@@ -1131,6 +1281,12 @@ function QueueSection({
           <strong>{formatBytes(metrics.transferredBytes)}</strong>
         </div>
       </div>
+      <ChannelCopySection
+        language={language}
+        live={live}
+        pendingActions={pendingActions}
+        run={run}
+      />
       <div className="td-transfer-actions">
         <div className="td-button-row td-transfer-actions-primary">
           <ActionButton

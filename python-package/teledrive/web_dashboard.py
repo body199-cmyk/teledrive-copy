@@ -821,6 +821,29 @@ th,td{text-align:right;padding:8px;border-bottom:1px solid var(--border);vertica
       </div>
       <div class="pane-footer"><span>قائمة الطابور تمرّر داخل صندوقها مستقلًا عن الصفحة.</span><span>أزرار كل صف تتحكم في ذلك العنصر وحده.</span></div>
     </div>
+    <div class="card" id="copyCard" aria-labelledby="copyTitle">
+      <div class="section-head"><span class="step-badge">↔</span><div><h3 id="copyTitle">النسخ إلى قناة تيليجرام</h3><p>انسخ ملفات قناة إلى قناة أخرى: الفيديو يُرسل كفيديو يعمل مباشرة، والملفات بأسمائها الأصلية، والفهرس مثبّت في الأعلى.</p></div></div>
+      <div class="row">
+        <input id="copySource" class="field" dir="ltr" placeholder="قناة المصدر: رابط أو معرّف" aria-label="قناة المصدر">
+        <input id="copyDestination" class="field" dir="ltr" placeholder="قناة الوجهة: رابط أو معرّف" aria-label="قناة الوجهة">
+        <button class="alt" id="btnCopyChannels" type="button">↻ القنوات</button>
+      </div>
+      <div class="row">
+        <button class="alt" id="btnCopyPlan" type="button">📋 خطة النسخ</button>
+        <button id="btnCopyEnqueue" type="button">➕ تجهيز النسخ</button>
+        <button id="btnCopyStart" type="button">▶️ ابدأ النسخ</button>
+        <button class="warn" id="btnCopyPause" type="button">⏸️ إيقاف مؤقت</button>
+        <button class="alt" id="btnCopyResume" type="button">⏩ استئناف</button>
+        <button class="danger" id="btnCopyStop" type="button">🛑 إنهاء</button>
+      </div>
+      <div class="row">
+        <button class="alt" id="btnCopyStatus" type="button">📊 الحالة</button>
+        <button class="alt" id="btnCopyIndex" type="button">📌 تحديث الفهرس</button>
+        <button class="alt" id="btnCopyBenchmark" type="button">⏱️ قياس السرعة</button>
+      </div>
+      <div class="msg" id="copyMsg" role="status"></div>
+      <p class="note" id="copyStatus">لا يوجد نسخ مسجّل بعد.</p>
+    </div>
     <p class="note">بيانات الدخول السرية لا تمر عبر هذه الواجهة. يجب اختيار مجلد Drive قبل إضافة العناصر إلى الطابور.</p>
   </section>
 
@@ -1543,6 +1566,62 @@ async function telegramAuthStep(step, values, button){
     return null;
   }finally{if(button) button.disabled=false;}
 }
+// ---- channel copy (same bridge actions as Gradio and the React panel) ----
+async function copyAction(actionId, payload, button){
+  if(button) button.disabled=true;
+  const message=$("copyMsg");
+  if(message){message.className="msg";message.textContent="جارٍ التنفيذ…";}
+  try{
+    const data=await postJson("api/action",{actionId:actionId,payload:payload||{},language:"ar"});
+    const status=(data && data.data && data.data.copy && data.data.copy.status) || "";
+    if(status) setText("copyStatus",status);
+    const ok=data && (data.status==="ok" || data.ok===true);
+    if(message){
+      message.className="msg "+(ok?"ok":"err");
+      message.textContent=(ok?"✅ ":"⚠️ ")+((data && data.message) || "");
+    }
+    return data;
+  }catch(_error){
+    if(message){message.className="msg err";message.textContent="تعذر الاتصال بـ Runtime. تأكد من تشغيل Colab ثم أعد المحاولة.";}
+    return null;
+  }finally{if(button) button.disabled=false;}
+}
+function copyPair(){
+  return {
+    source:($("copySource").value||"").trim(),
+    destination:($("copyDestination").value||"").trim()
+  };
+}
+function bindCopyButton(id, actionId, withPair){
+  const button=$(id);
+  if(!button) return;
+  button.addEventListener("click",function(){
+    const payload = withPair==="destination" ? {destination:copyPair().destination}
+      : withPair ? copyPair() : {};
+    copyAction(actionId, payload, button);
+  });
+}
+bindCopyButton("btnCopyChannels","copy.list_destinations",false);
+bindCopyButton("btnCopyPlan","copy.plan",true);
+bindCopyButton("btnCopyEnqueue","copy.enqueue",true);
+bindCopyButton("btnCopyStart","copy.start",false);
+bindCopyButton("btnCopyPause","copy.pause",false);
+bindCopyButton("btnCopyResume","copy.resume",false);
+bindCopyButton("btnCopyStop","copy.stop",false);
+bindCopyButton("btnCopyStatus","copy.status",false);
+bindCopyButton("btnCopyIndex","copy.refresh_index","destination");
+bindCopyButton("btnCopyBenchmark","copy.benchmark",false);
+// Progress without pressing anything: the engine's own line, every 5 seconds.
+setInterval(async function(){
+  if(document.visibilityState!=="visible") return;
+  try{
+    const res=await fetch("api/copy/status",{cache:"no-store"});
+    if(!res.ok) return;
+    const data=await res.json();
+    if(data && data.line) setText("copyStatus",data.line);
+  }catch(_error){}
+},5000);
+
 $("btnTelegramCredentials").addEventListener("click",function(){
   const apiId=$("telegramApiId").value.trim();
   const apiHash=$("telegramApiHash").value.trim();
@@ -2483,6 +2562,17 @@ def create_web_app(ctx: Any):
     @app.get("/api/state")
     def api_state():
         return JSONResponse(ctx.handlers.bridge_initial_response(), headers=_NO_STORE)
+
+    @app.get("/api/copy/status")
+    def api_copy_status():
+        """The copy engine's own status line, for the dashboard's 5s refresh."""
+        try:
+            return JSONResponse(
+                {"line": ctx.channel_copy.status_line(), "status": ctx.channel_copy.status()},
+                headers=_NO_STORE,
+            )
+        except Exception:  # noqa: BLE001 - a status read must never break the page
+            return JSONResponse({"line": "", "status": {}}, headers=_NO_STORE)
 
     @app.get("/api/logs")
     def api_logs(level: str = "ALL", lines: int = 120):

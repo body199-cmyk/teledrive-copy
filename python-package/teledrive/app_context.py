@@ -98,6 +98,12 @@ class ApplicationContext:
         # succeeds while the binder validates every spec at build time.
         self.flow = FlowService(self)
 
+        # Telegram-channel destination (copy one channel into another).
+        # Independent of Drive: a channel copy must work with Drive disconnected.
+        from .channel_copy import ChannelCopyService
+
+        self.channel_copy = ChannelCopyService(self)
+
         # Binding layer (Phase 2).
         self.handlers = Handlers(self)
         self.binder = UIBinder(self, self.handlers)
@@ -124,10 +130,20 @@ class ApplicationContext:
         return self.drive_client
 
     def ensure_transfer_manager(self, drive_folder_id: Optional[str] = None):
-        """The ONE TransferManager for this context; reused on every Start."""
+        """The ONE TransferManager for this context; reused on every Start.
+
+        Drive is optional: a batch whose destination is a Telegram channel must
+        run with Drive disconnected, so a missing Drive service is not an error
+        here. The Drive-only code paths still refuse loudly when they need it.
+        """
         from .transfer_manager import TransferManager
 
-        drive = self.ensure_drive_client()
+        drive = None
+        try:
+            if getattr(self.drive_auth, "connected", False):
+                drive = self.ensure_drive_client()
+        except Exception as exc:  # pragma: no cover - defensive
+            _log.warning("drive client unavailable: %s", type(exc).__name__)
         if self.transfer_manager is None:
             self.transfer_manager = TransferManager(
                 self.telegram_auth.client if self.telegram_auth else None,

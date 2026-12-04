@@ -271,28 +271,39 @@ class SelectionService:
         if not items:
             raise NothingSelectedError("no items selected")
         ctx = self.ctx
-        # Target folder must exist and be persisted by ID (root only counts
-        # when the node explicitly selected it — require_selected() reads the
-        # persisted ID, so an unselected root never passes silently).
-        folder = ctx.drive_folders.require_selected()
+        # A Telegram-channel destination needs no Drive folder and no Drive
+        # quota: the bytes go back into Telegram. The local-disk gate still
+        # applies to every destination because the file is downloaded first.
+        channel_only = all(
+            str(getattr(i, "destination_kind", "drive") or "drive") == "telegram"
+            for i in items
+        )
+        folder = None
+        if not channel_only:
+            # Target folder must exist and be persisted by ID (root only counts
+            # when the node explicitly selected it — require_selected() reads the
+            # persisted ID, so an unselected root never passes silently).
+            folder = ctx.drive_folders.require_selected()
         total = sum(int(i.size_bytes or 0) for i in items)
         largest = max([int(i.size_bytes or 0) for i in items] or [0])
         from .storage_manager import preflight as storage_preflight
         ok_disk, free = storage_preflight(largest)
         if not ok_disk:
             raise LocalDiskError(f"local disk reserve: free={free} need={largest}")
-        drive_auth = ctx.drive_auth
-        if drive_auth is not None and drive_auth.connected and ctx.drive_client is not None:
-            from .drive_quota import preflight_or_raise
-            try:
-                preflight_or_raise(ctx.drive_client, total)
-            except RuntimeError as exc:
-                raise QuotaRefusedError(str(exc)) from exc
+        if not channel_only:
+            drive_auth = ctx.drive_auth
+            if drive_auth is not None and drive_auth.connected and ctx.drive_client is not None:
+                from .drive_quota import preflight_or_raise
+                try:
+                    preflight_or_raise(ctx.drive_client, total)
+                except RuntimeError as exc:
+                    raise QuotaRefusedError(str(exc)) from exc
         enqueued = ctx.queue_manager.bulk_enqueue(items)
         db.add_event("", "queue", "enqueued", {
             "count": len(enqueued),
-            "folder_id": folder.id,
+            "folder_id": folder.id if folder is not None else "",
             "total_bytes": total,
+            "destination": "telegram" if channel_only else "drive",
         })
         return enqueued
 

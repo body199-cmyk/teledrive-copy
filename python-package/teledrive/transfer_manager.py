@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 from . import checkpoint_manager, database as db
 from .config import (
     CONFIG,
+    COPY_MAX_PENDING_FILES,
     DOWNLOAD_REQUEST_SIZE,
     FAST_DOWNLOAD_MIN_BYTES,
     MAX_CONCURRENT_TG_DOWNLOADS,
@@ -55,6 +56,7 @@ class TransferManager:
         # Drive uploader (disk backpressure).
         self._tg_sema: Optional[asyncio.Semaphore] = None
         self._upload_sema: Optional[asyncio.Semaphore] = None
+        self._copy_sema: Optional[asyncio.Semaphore] = None
         # M26-T01 / RC-1: pause(), resume() and stop() are called from the
         # Gradio request thread while run() lives on the AsyncRuntime thread.
         # asyncio.Event is NOT thread-safe across loops/threads, so a resume
@@ -87,6 +89,28 @@ class TransferManager:
     @property
     def queue(self):
         return self._queue
+
+    # ---- channel destination -----------------------------------------------
+
+    @property
+    def channel_copy(self):
+        """The channel-copy service for this context, or None in a bare test."""
+        ctx = getattr(self._queue, "ctx", None)
+        return getattr(ctx, "channel_copy", None)
+
+    @staticmethod
+    def _is_channel_item(item: MediaItem) -> bool:
+        return str(getattr(item, "destination_kind", "drive") or "drive") == "telegram"
+
+    def _copy_buffer(self) -> asyncio.Semaphore:
+        """Bound finished files waiting for their turn in the posting order.
+
+        A channel post is strictly ordered, so a slow upload must not let
+        completed downloads pile up and fill the Colab disk.
+        """
+        if self._copy_sema is None:
+            self._copy_sema = asyncio.Semaphore(max(1, COPY_MAX_PENDING_FILES))
+        return self._copy_sema
 
     def set_scope(self, item_ids) -> set[str]:
         """Restrict this run to the selected items only."""
@@ -398,7 +422,7 @@ class TransferManager:
         download permit is released, which keeps at most MAX_PENDING_UPLOADS
         finished files on disk while still allowing downloads to continue.
         """
-        buffer_slot = self._upload_buffer()
+        buffer_slot = self._copy_buffer() if self._is_channel_item(item) else self._upload_buffer()
         async with self._semaphore():
             if self._stop.is_set() or self.item_stopped(item.id):
                 self._queue.try_transition(item.id, "Stopped")
@@ -453,7 +477,9 @@ class TransferManager:
         # exactly what stopped Telegram downloads on the owner's queue. The
         # pre-check only runs while the shared Drive service is idle; otherwise
         # the upload stage reuses the existing Drive file instead.
-        rep = await self._duplicate_precheck(item)
+        rep = None
+        if not self._is_channel_item(item):
+            rep = await self._duplicate_precheck(item)
         if rep is not None and rep.is_duplicate:
             self._queue.try_transition(item.id, "Skipped", reason="duplicate", drive_file_id=rep.drive_file_id or "")
             PROGRESS.finish_item(item.id, ok=True, skipped=True)
@@ -532,6 +558,9 @@ class TransferManager:
         every upload retry re-entered the whole item, so the already-downloaded
         .part file was downloaded again from byte zero.
         """
+        if self._is_channel_item(item):
+            await self._channel_upload_stage(item)
+            return
         attempt = 0
         while True:
             attempt += 1
@@ -875,4 +904,124 @@ class TransferManager:
         getter = getattr(self.drive, "get_file", None)
         meta = getter(file_id) if callable(getter) else None
         verify_metadata(meta, item.size_bytes, self.drive_folder_id, item.source_key)
+
+    # ---- Telegram-channel destination -------------------------------------
+
+    async def _channel_upload_stage(self, item: MediaItem) -> None:
+        """Post one downloaded file to its destination channel, in source order.
+
+        The order gate is what makes a parallel download pipeline produce a
+        strictly ordered channel: an item waits until every earlier source
+        message has been posted or explicitly skipped. A permanent failure
+        advances the gate instead of stalling the rest of the run, and the gap
+        is recorded so the index can show it.
+        """
+        service = self.channel_copy
+        if service is None:
+            raise RuntimeError("channel copy service is not available")
+        gate = service.gate_for(int(item.destination_chat_id or 0))
+        attempt = 0
+        while True:
+            attempt += 1
+            if not await self._wait_resume():
+                self._stop_item_row(item)
+                return
+            if self._stop.is_set() or not await self._wait_item(item.id):
+                self._stop_item_row(item)
+                return
+            await gate.wait_turn(int(item.dest_seq or 1))
+            try:
+                await self._run_channel_upload(item)
+                return
+            except TransferPaused:
+                self._pause_item_row(item)
+                return
+            except TransferStopped:
+                self._stop_item_row(item)
+                return
+            except Exception as exc:
+                err = classify(exc)
+                item.last_error_code = err.code
+                item.last_error_msg = str(exc)[:400]
+                db.upsert_item(item)
+                db.add_event(item.id, "error", err.code,
+                             {"attempt": attempt, "cat": err.category, "stage": "channel"})
+                if err.code == "TG_FLOOD_WAIT":
+                    # A FloodWait is Telegram's own pacing instruction, not a
+                    # failed attempt: sleep exactly what it asks, keep the
+                    # attempt budget, and persist state before sleeping so a
+                    # kill during the wait resumes without re-posting.
+                    attempt = max(0, attempt - 1)
+                    wait_seconds = 0.0
+                    if err.suggested_action.startswith("wait_"):
+                        try:
+                            wait_seconds = float(err.suggested_action.split("wait_", 1)[1].rstrip("s"))
+                        except (TypeError, ValueError):
+                            wait_seconds = 0.0
+                    if wait_seconds > 0:
+                        service.persist_state()
+                        _log.warning(
+                            "copy FloodWait %.0fs on seq=%s; waiting", wait_seconds, item.dest_seq
+                        )
+                        print(f"copy: FloodWait {wait_seconds:.0f}s on seq {item.dest_seq}", flush=True)
+                        await asyncio.sleep(min(wait_seconds, 6 * 3600) + 2)
+                        continue
+                if not should_retry(err, attempt):
+                    self._queue.try_transition(item.id, "Failed", reason=err.code)
+                    PROGRESS.finish_item(item.id, ok=False)
+                    service.record_failure(item, err.code)
+                    await gate.advance(int(item.dest_seq or 1))
+                    service.persist_state()
+                    _log.warning("copy item failed permanently id=%s code=%s", item.id, err.code)
+                    return
+                self._queue.try_transition(item.id, "NeedsRetry", reason=err.code)
+                await sleep_for_error(err, attempt)
+                self._queue.try_transition(item.id, "Pending", reason="retry")
+
+    async def _run_channel_upload(self, item: MediaItem) -> None:
+        """One posting attempt: send, verify by read-back, then delete the file.
+
+        Ordering of the durable writes matters: the destination message id is
+        committed to SQLite and pushed to Drive BEFORE the local file is
+        deleted, so a kill at any point either leaves a row that reconciles to
+        the posted message or a row that re-posts, never a silent loss.
+        """
+        service = self.channel_copy
+        safe = sanitize_filename(item.safe_name or item.original_name or f"{item.id}.{item.extension}")
+        actual = Path(item.temp_path) if item.temp_path else temp_path_for(item.id, safe)
+        if not actual.exists():
+            raise RuntimeError("downloaded file missing")
+
+        self._queue.transition(item.id, "Uploading")
+        loop = asyncio.get_running_loop()
+
+        def up_cb(current: int, total: int) -> None:
+            self._raise_if_interrupted(item.id)
+            PROGRESS.update(item.id, current, phase="upload")
+            if self._should_persist(item.id, force=False):
+                db.upsert_item(item)
+
+        result = await service.upload_item(item, actual, progress_cb=up_cb)
+        self._queue.transition(item.id, "Verifying")
+        service.record_success(item, result)
+        self._queue.transition(
+            item.id,
+            "Uploaded",
+            upload_pct=100.0,
+            destination_message_id=int(result.get("message_id") or 0),
+            sent_kind=str(result.get("kind") or ""),
+        )
+        self._reset_progress_throttle(item.id)
+        PROGRESS.finish_item(item.id, ok=True)
+        await service.gate_for(int(item.destination_chat_id or 0)).advance(int(item.dest_seq or 1))
+        state = service.persist_state()
+        _log.info(
+            "copy posted seq=%s msg=%s as %s dest_id=%s state_rows=%s",
+            item.dest_seq,
+            result.get("message_id"),
+            result.get("kind"),
+            item.destination_chat_id,
+            state.get("rows"),
+        )
+        print("copy: " + service.status_line(), flush=True)
 

@@ -47,6 +47,16 @@ class MediaItem:
     temp_path: str = ""
     drive_file_id: str = ""
     drive_folder_id: str = ""
+    # Destination (channel copy). "drive" keeps the original behaviour;
+    # "telegram" copies the file into a channel instead of Drive. The
+    # destination is part of the row identity, so one source message can go to
+    # Drive AND to a channel without the two rows colliding.
+    destination_kind: str = "drive"
+    destination_chat_id: int = 0
+    destination_title: str = ""
+    destination_message_id: int = 0
+    dest_seq: int = 0
+    sent_kind: str = ""
     attempts: int = 0
     last_error_code: str = ""
     last_error_msg: str = ""

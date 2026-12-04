@@ -821,6 +821,167 @@ class TelegramService:
         _log.info("resumed download from offset=%s", offset)
         return result
 
+    # ---- channel destination: reading a source channel, posting to a target ----
+
+    async def iter_channel_documents(self, chat: Any, limit: Optional[int] = None):
+        """Yield the documents of a channel oldest-first, in message-id order.
+
+        ``reverse=True`` is what makes the order oldest-to-newest; the copy
+        engine relies on it so the destination mirrors the source exactly.
+        """
+        assert self.client
+        from telethon.tl.types import InputMessagesFilterDocument
+
+        async for message in self.client.iter_messages(
+            chat, limit=limit, reverse=True, filter=InputMessagesFilterDocument()
+        ):
+            if getattr(message, "document", None) is not None:
+                yield message
+
+    async def channel_info(self, chat: Any) -> dict[str, Any]:
+        """Title, id, username and posting rights for one channel."""
+        assert self.client
+        entity = await self.client.get_entity(chat)
+        rights = getattr(entity, "admin_rights", None)
+        can_post = bool(getattr(entity, "creator", False)) or bool(
+            getattr(rights, "post_messages", False)
+        )
+        return {
+            "id": int(getattr(entity, "id", 0) or 0),
+            "title": str(getattr(entity, "title", "") or ""),
+            "username": getattr(entity, "username", None),
+            "can_post": can_post,
+            "is_broadcast": bool(getattr(entity, "broadcast", False)),
+            "protected": bool(getattr(entity, "noforwards", False)),
+        }
+
+    async def list_admin_channels(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Channels where the signed-in account may post (copy destinations)."""
+        assert self.client
+        found: list[dict[str, Any]] = []
+        async for dialog in self.client.iter_dialogs(limit=limit):
+            if not getattr(dialog, "is_channel", False):
+                continue
+            entity = getattr(dialog, "entity", None)
+            if entity is None:
+                continue
+            rights = getattr(entity, "admin_rights", None)
+            can_post = bool(getattr(entity, "creator", False)) or bool(
+                getattr(rights, "post_messages", False)
+            )
+            if not can_post:
+                continue
+            found.append(
+                {
+                    "id": int(getattr(entity, "id", 0) or 0),
+                    "title": str(getattr(entity, "title", "") or ""),
+                    "username": getattr(entity, "username", None),
+                }
+            )
+        found.sort(key=lambda item: item["title"].lower())
+        return found
+
+    @staticmethod
+    def _video_attributes(filename: str, probe: Any) -> list[Any]:
+        from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo
+
+        return [
+            DocumentAttributeFilename(filename),
+            DocumentAttributeVideo(
+                duration=max(1, int(getattr(probe, "duration", 1) or 1)),
+                w=max(2, int(getattr(probe, "width", 0) or 0)),
+                h=max(2, int(getattr(probe, "height", 0) or 0)),
+                supports_streaming=True,
+            ),
+        ]
+
+    async def send_channel_video(
+        self,
+        chat: Any,
+        file_path: str,
+        filename: str,
+        probe: Any,
+        caption: Optional[str] = None,
+        workers: int = 1,
+        reply_to: Optional[int] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+    ):
+        """Upload one file as a PLAYABLE video carrying its real name.
+
+        The source documents have only a file-name attribute, so re-sending
+        them with the source attributes produces a generic document. The video
+        attribute is what makes the destination stream the file.
+        """
+        assert self.client
+        from .media_probe import VIDEO_MIME
+
+        kwargs = {
+            "caption": caption,
+            "attributes": self._video_attributes(filename, probe),
+            "mime_type": VIDEO_MIME,
+            "force_document": False,
+            "supports_streaming": True,
+            "part_size_kb": 512,
+            "reply_to": reply_to,
+            "progress_callback": progress_callback,
+        }
+        if workers and int(workers) > 1:
+            try:
+                return await self.client.send_file(
+                    chat, file_path, workers=int(workers), **kwargs
+                )
+            except TypeError:
+                # Older Telethon without parallel upload: one stream still works.
+                _log.warning("send_file rejected workers=%s; single stream", workers)
+        return await self.client.send_file(chat, file_path, **kwargs)
+
+    async def send_channel_document(
+        self,
+        chat: Any,
+        file_path: str,
+        filename: str,
+        caption: Optional[str] = None,
+        workers: int = 1,
+        reply_to: Optional[int] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+    ):
+        """Upload a non-video file as a document with its real name."""
+        assert self.client
+        from telethon.tl.types import DocumentAttributeFilename
+
+        kwargs = {
+            "caption": caption,
+            "attributes": [DocumentAttributeFilename(filename)],
+            "force_document": True,
+            "part_size_kb": 512,
+            "reply_to": reply_to,
+            "progress_callback": progress_callback,
+        }
+        if workers and int(workers) > 1:
+            try:
+                return await self.client.send_file(
+                    chat, file_path, workers=int(workers), **kwargs
+                )
+            except TypeError:
+                _log.warning("send_file rejected workers=%s; single stream", workers)
+        return await self.client.send_file(chat, file_path, **kwargs)
+
+    async def send_channel_text(
+        self, chat: Any, text: str, reply_to: Optional[int] = None
+    ):
+        assert self.client
+        return await self.client.send_message(chat, text, reply_to=reply_to)
+
+    async def pin_channel_message(self, chat: Any, message_id: int) -> None:
+        assert self.client
+        await self.client.pin_message(chat, int(message_id), notify=False)
+
+    async def delete_channel_messages(self, chat: Any, message_ids: list[int]) -> None:
+        assert self.client
+        if not message_ids:
+            return
+        await self.client.delete_messages(chat, [int(i) for i in message_ids])
+
     async def disconnect(self) -> None:
         await self._close_media_pool()
         if self.client:

@@ -160,6 +160,26 @@ PARALLEL_DOWNLOAD_WINDOW_CHUNKS = max(PARALLEL_DOWNLOAD_STREAMS * 6, 64)
 # filling local disk with finished .part files.
 MAX_PENDING_UPLOADS = _bounded_env_int("TELEDRIVE_UPLOAD_BUFFER", 100, 1, 100)
 
+# ---------------------------------------------------------------------------
+# Telegram-channel destination (copy one channel into another).
+#
+# The destination is a channel, so the upload stage is MTProto rather than
+# Drive. COPY_UPLOAD_WORKERS is the number of parallel upload connections used
+# for ONE file; the benchmark action measures what the account actually allows
+# before anyone commits to a 275 GB run. COPY_MAX_PENDING_FILES bounds how many
+# finished files may wait on local disk for their turn in the posting order.
+# ---------------------------------------------------------------------------
+COPY_UPLOAD_WORKERS = _bounded_env_int("TELEDRIVE_COPY_UPLOAD_WORKERS", 1, 1, 8)
+COPY_MAX_PENDING_FILES = _bounded_env_int("TELEDRIVE_COPY_PENDING_FILES", 2, 1, 8)
+COPY_INDEX_REFRESH_EVERY = _bounded_env_int("TELEDRIVE_COPY_INDEX_EVERY", 25, 1, 500)
+COPY_INDEX_REFRESH_SECONDS = _bounded_env_int("TELEDRIVE_COPY_INDEX_SECONDS", 600, 30, 86400)
+
+# COPY_STALL_SECONDS is how long a copy may report no progress at all before the
+# supervisor treats the run as dead. A single 1.86 GB file at the measured
+# ~1.2 MB/s takes ~26 minutes, so the watchdog keys on byte/row progress, not on
+# the presence of a running task: silence this long means the drain is wedged.
+COPY_STALL_SECONDS = _bounded_env_int("TELEDRIVE_COPY_STALL_SECONDS", 900, 120, 7200)
+
 RETRY_MAX_ATTEMPTS = 5
 RETRY_BASE_SECONDS = 2.0
 RETRY_MULTIPLIER = 2.0

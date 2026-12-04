@@ -141,10 +141,35 @@ def get_item(item_id: str) -> Optional[MediaItem]:
         return _row_to_item(r) if r else None
 
 
-def find_by_source_key(source_key: str) -> Optional[MediaItem]:
+def find_by_source_key(
+    source_key: str, destination_kind: str = "drive", destination_chat_id: int = 0
+) -> Optional[MediaItem]:
+    """One row for this source key AT THIS DESTINATION.
+
+    The same source message may legitimately have a Drive row and a channel
+    row, so a bare source-key lookup would return whichever was written first.
+    The defaults keep the original Drive behaviour for existing callers.
+    """
     with cursor() as c:
-        r = c.execute("SELECT * FROM media_items WHERE source_key=?", (source_key,)).fetchone()
+        r = c.execute(
+            "SELECT * FROM media_items WHERE source_key=? AND destination_kind=? "
+            "AND destination_chat_id=?",
+            (source_key, destination_kind, int(destination_chat_id)),
+        ).fetchone()
         return _row_to_item(r) if r else None
+
+
+def items_for_destination(
+    destination_chat_id: int, destination_kind: str = "telegram"
+) -> list[MediaItem]:
+    """Every row already created for one destination."""
+    with cursor() as c:
+        rows = c.execute(
+            "SELECT * FROM media_items WHERE destination_kind=? AND destination_chat_id=? "
+            "ORDER BY dest_seq, message_id",
+            (destination_kind, int(destination_chat_id)),
+        ).fetchall()
+        return [_row_to_item(r) for r in rows]
 
 
 def list_items(state: str | None = None, limit: int = 500) -> list[MediaItem]:

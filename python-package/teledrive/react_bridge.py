@@ -79,6 +79,8 @@ _NO_ARGS = {
     "queue.refresh",
     "dashboard.refresh", "settings.toggle_language", "export.build_zip",
     "export.colab_cells", "recovery.restore", "maintenance.checkpoint",
+    "copy.list_destinations", "copy.start", "copy.pause", "copy.resume",
+    "copy.stop", "copy.status", "copy.benchmark",
 }
 
 _ITEM_ACTIONS = {
@@ -253,6 +255,13 @@ class ReactBridge:
             )
         if action_id == "drive.select_folder":
             return (str(payload.get("folderId") or "").strip(),)
+        if action_id == "copy.plan" or action_id == "copy.enqueue":
+            return (
+                str(payload.get("source") or "").strip(),
+                str(payload.get("destination") or "").strip(),
+            )
+        if action_id == "copy.refresh_index":
+            return (str(payload.get("destination") or "").strip(),)
         if action_id == "analyze.remember_link":
             return (str(payload.get("link") or "").strip(),)
         if action_id == "analyze.run":
@@ -307,6 +316,10 @@ class ReactBridge:
                 label, _, folder_id = str(raw).rpartition(" :: ")
                 folders.append({"id": folder_id or str(raw), "name": label or str(raw)})
             return {"folders": folders}
+        if action_id.startswith("copy."):
+            first = result[0] if isinstance(result, (list, tuple)) and result else result
+            text = _safe_text(_update_value(first) or "")
+            return {"copy": {"status": text}} if text else None
         if action_id in {"logs.refresh", "logs.search"}:
             first = result[0] if isinstance(result, (list, tuple)) and result else result
             return {"logs": _safe_text(_update_value(first) or "")}

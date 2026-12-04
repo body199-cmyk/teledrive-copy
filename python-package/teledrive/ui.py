@@ -329,6 +329,8 @@ def _render_shell(
                     with gr.Group(elem_classes=["td-card"], visible=show["step5"]) as step5_group:
                         _monitor_refs = _step_monitor(ctx, binder, seed)
                     _logs_refs = _monitor_refs["logs"]
+                    with gr.Group(elem_classes=["td-card"]) as step6_group:
+                        _copy_refs = _step_copy(ctx, binder, seed, _queue_refs["queue_table"])
                     _set_refs = _advanced(ctx, binder, seed, lang)
 
             _analyze_refs = dict(_scan_refs)
@@ -351,6 +353,13 @@ def _render_shell(
                 step3_group=step3_group,
                 step4_group=step4_group,
                 step5_group=step5_group,
+                step6_group=step6_group,
+                copy_status=_copy_refs["copy_status"],
+                copy_source=_copy_refs["source"],
+                copy_destination=_copy_refs["destination"],
+                copy_plan_btn=_copy_refs["plan_btn"],
+                copy_enqueue_btn=_copy_refs["enqueue_btn"],
+                copy_start_btn=_copy_refs["start_btn"],
                 selection_summary=_select_refs["selection_summary"],
                 queue_hint=_queue_refs["queue_hint"],
                 logs_box=_logs_refs["logs_box"],
@@ -410,6 +419,7 @@ def _render_shell(
                 telegram_chip=telegram_chip, drive_chip=drive_chip,
                 folder_chip=folder_chip, top_zip_btn=top_zip_btn,
                 flow_sync_btn=flow_sync_btn,
+                copy=_copy_refs,
                 flow_outputs=[
                     flow_banner,                        # 1
                     chips_md,                           # 2
@@ -789,6 +799,61 @@ def _step_monitor(ctx, binder, seed) -> dict[str, Any]:
     }
 
 
+def _step_copy(ctx, binder, seed, queue_table) -> dict[str, Any]:
+    """Step 6 — copy one channel's files into another channel.
+
+    Same queue, same retries, same checkpoints as the Drive path: only the
+    upload stage differs. Every control here is a declared copy.* action, so
+    nothing renders unless its handler and proof test exist.
+    """
+    # Not a numbered flow step: copying to a channel is an alternative
+    # destination, not a stage the Drive flow must pass through.
+    gr.HTML(
+        "<div class='td-step-head'>"
+        "<span class='td-step-no'>↔</span>"
+        f"<span class='td-step-title'>{t('copy.card_title')}</span>"
+        "</div>"
+    )
+    with gr.Group(elem_classes=["td-card"]):
+        gr.Markdown(t("copy.card_hint"), elem_classes=["td-hint"])
+        with gr.Row():
+            source = gr.Dropdown(
+                choices=list(seed.get("copy_channels") or []),
+                value=None, allow_custom_value=True,
+                label=t("copy.source_channel"), scale=3,
+            )
+            destination = gr.Dropdown(
+                choices=list(seed.get("copy_channels") or []),
+                value=None, allow_custom_value=True,
+                label=t("copy.destination_channel"), scale=3,
+            )
+            channels_btn = binder.button(gr, "copy.list_destinations", variant="secondary")
+        with gr.Row():
+            plan_btn = binder.button(gr, "copy.plan", variant="secondary")
+            enqueue_btn = binder.button(gr, "copy.enqueue", variant="primary")
+            index_btn = binder.button(gr, "copy.refresh_index", variant="secondary")
+            benchmark_btn = binder.button(gr, "copy.benchmark", variant="secondary")
+        with gr.Row():
+            start_btn = binder.button(gr, "copy.start", variant="primary")
+            pause_btn = binder.button(gr, "copy.pause")
+            resume_btn = binder.button(gr, "copy.resume")
+            stop_btn = binder.button(gr, "copy.stop", variant="stop")
+            status_btn = binder.button(gr, "copy.status", variant="secondary")
+        copy_status = gr.Textbox(
+            value=seed.get("copy_status") or t("copy.nothing_queued"),
+            label=t("dash.queue_status"), interactive=False,
+        )
+    return {
+        "source": source, "destination": destination,
+        "channels_btn": channels_btn, "plan_btn": plan_btn,
+        "enqueue_btn": enqueue_btn, "index_btn": index_btn,
+        "benchmark_btn": benchmark_btn, "start_btn": start_btn,
+        "pause_btn": pause_btn, "resume_btn": resume_btn,
+        "stop_btn": stop_btn, "status_btn": status_btn,
+        "copy_status": copy_status, "queue_table": queue_table,
+    }
+
+
 def _step_logs(ctx, binder, seed) -> dict[str, Any]:
     """Redacted logs (zone «nav.logs»), inside step 5."""
     with gr.Accordion(t("nav.logs"), open=False):
@@ -917,7 +982,7 @@ def _advanced(ctx, binder, seed, lang) -> dict[str, Any]:
 def _bind_actions(
     ctx, binder, *, conn, analyze, queue, logs, sets, monitor,
     lang, theme, active_tab, telegram_chip, drive_chip, folder_chip,
-    top_zip_btn, flow_sync_btn, flow_outputs,
+    top_zip_btn, flow_sync_btn, flow_outputs, copy=None,
 ) -> None:
     # M20-T03: registered BEFORE every other wire() so each of them is chained
     # with a read-only flow.sync — the visible step always matches the context.
@@ -1071,6 +1136,25 @@ def _bind_actions(
                 [sets["zip_message"], sets["zip_file"]])
     binder.wire(sets["colab_cells_btn"], "export.colab_cells", [],
                 [sets["colab_cells_box"], sets["colab_status"]])
+
+    # Channel copy — every handler answers (status text, queue rows), so the
+    # copy card and the queue table always show the same live numbers.
+    if copy:
+        copy_outputs = [copy["copy_status"], copy["queue_table"]]
+        binder.wire(copy["channels_btn"], "copy.list_destinations", [],
+                    [copy["source"], copy["destination"], copy["copy_status"]])
+        binder.wire(copy["plan_btn"], "copy.plan",
+                    [copy["source"], copy["destination"]], copy_outputs)
+        binder.wire(copy["enqueue_btn"], "copy.enqueue",
+                    [copy["source"], copy["destination"]], copy_outputs)
+        binder.wire(copy["start_btn"], "copy.start", [], copy_outputs)
+        binder.wire(copy["pause_btn"], "copy.pause", [], copy_outputs)
+        binder.wire(copy["resume_btn"], "copy.resume", [], copy_outputs)
+        binder.wire(copy["stop_btn"], "copy.stop", [], copy_outputs)
+        binder.wire(copy["status_btn"], "copy.status", [], copy_outputs)
+        binder.wire(copy["index_btn"], "copy.refresh_index",
+                    [copy["destination"]], copy_outputs)
+        binder.wire(copy["benchmark_btn"], "copy.benchmark", [], copy_outputs)
 
     # The manual flow refresh: same read-only action the chain runs after every
     # other wire, so the user can always re-derive the step from the context.

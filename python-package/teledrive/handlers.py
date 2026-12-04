@@ -131,6 +131,7 @@ ERROR_ARITY: dict[str, int] = {
     "logs.refresh": 2,       # (logs_text, status)
     "logs.search": 2,        # (logs_text, status)
     "logs.download": 2,      # (file_component, status)
+    "copy.list_destinations": 3,  # (source choices, destination choices, status)
     "dashboard.refresh": 1,  # (dashboard_json)
     "settings.set_concurrency": 2,  # (slider_value, status)
     "settings.set_auto_refresh": 2,  # (radio_value, status)
@@ -187,6 +188,9 @@ class Handlers:
             header, queue_rows = self._queue_view(self.ctx.queue_manager.snapshot())
             rows, preview, enqueue_update, _groups = self._selection_view()
             return message, queue_rows, header, preview, enqueue_update
+        if action_id.startswith("copy.") and action_id != "copy.list_destinations":
+            # A refused copy action must not blank the queue table.
+            return message, self.queue_rows()
         arity = ERROR_ARITY.get(action_id, DEFAULT_QUEUE_ARITY)
         if arity <= 1:
             return message
@@ -270,6 +274,114 @@ class Handlers:
         from . import database as db
 
         return rows_for(db.list_items(limit=500))
+
+    # ---- Channel copy (Telegram -> Telegram) ----
+    #
+    # Every copy handler answers with (status text, queue rows) so the same
+    # code path feeds the Gradio card, the React panel and the web dashboard:
+    # the panel never renders a number the engine did not produce.
+
+    def _copy_rows(self) -> list:
+        return self.queue_rows()
+
+    def _copy_status_text(self, status: dict) -> str:
+        parts: list[str] = []
+        for entry in status.get("destinations") or []:
+            parts.append(
+                "{title}: {done}/{total} ({pct}%) · {bdone}/{btotal} · {speed}/s · {failed} {failed_label}".format(
+                    title=entry.get("title") or entry.get("id"),
+                    done=entry.get("done"),
+                    total=entry.get("total"),
+                    pct=entry.get("percent"),
+                    bdone=human_bytes(entry.get("bytes_done")),
+                    btotal=human_bytes(entry.get("bytes_total")),
+                    speed=human_bytes(entry.get("speed_bps")),
+                    failed=entry.get("failed"),
+                    failed_label=t("dash.failed"),
+                )
+            )
+        return " | ".join(parts) if parts else t("copy.nothing_queued")
+
+    def _copy_plan_text(self, plan: dict) -> str:
+        source = (plan.get("source") or {}).get("title") or ""
+        destination = (plan.get("destination") or {}).get("title") or ""
+        return (
+            f"{source} → {destination} · {t('copy.files')}: {plan.get('total', 0)} · "
+            f"{plan.get('total_human', '')} · {t('copy.pending')}: {plan.get('pending', 0)} · "
+            f"{plan.get('pending_human', '')} · {t('copy.largest')}: "
+            f"{human_bytes(plan.get('largest_bytes', 0))} · "
+            f"{t('copy.already_done')}: {plan.get('already_done', 0)}"
+        )
+
+    @action("copy.list_destinations")
+    def h_copy_list_destinations(self):
+        channels = self.call("copy.list_destinations") or []
+        choices = [
+            f"{str(channel.get('title') or channel.get('id'))} :: {int(channel.get('id') or 0)}"
+            for channel in channels
+        ]
+        status = t("copy.channels_found").format(n=len(choices))
+        return component_update(choices=choices), component_update(choices=choices), status
+
+    @action("copy.plan")
+    def h_copy_plan(self, source: str = "", destination: str = ""):
+        plan = self.call(
+            "copy.plan", str(source or "").strip(), str(destination or "").strip()
+        )
+        return self._copy_plan_text(plan), self._copy_rows()
+
+    @action("copy.enqueue")
+    def h_copy_enqueue(self, source: str = "", destination: str = ""):
+        result = self.call(
+            "copy.enqueue", str(source or "").strip(), str(destination or "").strip()
+        )
+        text = t("copy.enqueued").format(
+            n=result.get("enqueued", 0), skipped=result.get("skipped_existing", 0)
+        )
+        return status_ok(text), self._copy_rows()
+
+    @action("copy.start")
+    def h_copy_start(self):
+        self.call("copy.start")
+        return status_ok(t("copy.started")), self._copy_rows()
+
+    @action("copy.pause")
+    def h_copy_pause(self):
+        self.call("copy.pause")
+        return status_ok(t("copy.paused")), self._copy_rows()
+
+    @action("copy.resume")
+    def h_copy_resume(self):
+        self.call("copy.resume")
+        return status_ok(t("copy.resumed")), self._copy_rows()
+
+    @action("copy.stop")
+    def h_copy_stop(self):
+        self.call("copy.stop")
+        return status_ok(t("copy.stopped")), self._copy_rows()
+
+    @action("copy.status")
+    def h_copy_status(self):
+        return self._copy_status_text(self.call("copy.status")), self._copy_rows()
+
+    @action("copy.refresh_index")
+    def h_copy_refresh_index(self, destination: str = ""):
+        result = self.call("copy.refresh_index", str(destination or "").strip())
+        text = t("copy.index_done").format(
+            n=result.get("entries", 0), parts=result.get("parts", 0)
+        )
+        return status_ok(text), self._copy_rows()
+
+    @action("copy.benchmark")
+    def h_copy_benchmark(self):
+        result = self.call("copy.benchmark") or {}
+        measured = " · ".join(
+            "{streams}x {mbps} MB/s".format(
+                streams=row.get("streams"), mbps=row.get("mbps")
+            )
+            for row in (result.get("results") or [])
+        )
+        return status_ok(measured or t("copy.benchmark_empty")), self._copy_rows()
 
     # ---- Telegram ----
 
