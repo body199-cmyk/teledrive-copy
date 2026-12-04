@@ -75,6 +75,31 @@ class QueueManager:
 
     CLAIMABLE_STATES = ("Pending", "NeedsRetry", "Downloaded")
 
+    def force_state(self, item_id: str, to_state: str, **fields) -> Optional[MediaItem]:
+        """Write a row into a state the machine would refuse, deliberately.
+
+        Used ONLY for the one thing a post already achieved: a lecture that is
+        in the destination must end Uploaded whatever state a stale progress
+        write left the row in. The alternative - refusing the transition - turns
+        a posted lecture into a failed row that the next run posts again.
+        """
+        item = db.get_item(item_id)
+        if item is None:
+            return None
+        previous = item.state
+        item.state = str(to_state)
+        for key, value in fields.items():
+            if hasattr(item, key):
+                setattr(item, key, value)
+        db.upsert_item(item)
+        db.add_event(
+            item.id,
+            "state",
+            f"{previous}->{to_state} forced".strip(),
+            {"from": previous, "to": to_state, "forced": True},
+        )
+        return item
+
     def claim(self, item_id: str) -> bool:
         """Take one row for exactly one worker; False means someone else has it.
 

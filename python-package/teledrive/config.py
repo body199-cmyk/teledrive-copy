@@ -184,7 +184,10 @@ COPY_STAGE_MAX_BYTES = _bounded_env_int(
 COPY_STAGE_MIN_FREE_BYTES = _bounded_env_int(
     "TELEDRIVE_COPY_MIN_FREE_BYTES", 2 * 1024**3, 64 * 1024**2, 40 * 1024**3
 )
-COPY_MAX_PENDING_FILES = _bounded_env_int("TELEDRIVE_COPY_PENDING_FILES", 2, 1, 8)
+# Telethon uploads one file per stream: throughput comes from how many
+# DIFFERENT files are in flight, so this is the real speed control for a
+# channel copy (8 files at ~0.7 MB/s each is the measured 5.24 MB/s).
+COPY_MAX_PENDING_FILES = _bounded_env_int("TELEDRIVE_COPY_PENDING_FILES", 8, 1, 16)
 # Before posting, the newest N destination messages are checked for a row
 # whose recorded message id was lost. A bulk run must never post a lecture
 # twice because a restart dropped that id.

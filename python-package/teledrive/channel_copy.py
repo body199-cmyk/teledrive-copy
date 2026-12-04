@@ -1210,18 +1210,14 @@ class ChannelCopyService:
             return result
         try:
             folder_id = drive.ensure_folder(DRIVE_APPDATA_FOLDER)
-            existing = None
-            for child in drive.list_children(folder_id) or []:
-                if str(child.get("name") or "") == COPY_STATE_FILENAME:
-                    existing = child.get("id")
-                    break
-            if existing:
-                drive.upload_bytes(COPY_STATE_FILENAME, payload, folder_id, file_id=existing)
-            else:
-                result["drive_file_id"] = drive.upload_bytes(
-                    COPY_STATE_FILENAME, payload, folder_id
-                )
-            result["drive_file_id"] = result["drive_file_id"] or existing
+            # upsert_bytes replaces the single file of this name or creates it.
+            # upload_bytes has no file_id parameter, and passing one raised a
+            # TypeError that this except swallowed: the snapshot on Drive then
+            # stopped being updated after the first write, which is the state a
+            # fresh Colab VM resumes from.
+            result["drive_file_id"] = drive.upsert_bytes(
+                COPY_STATE_FILENAME, payload, folder_id
+            )
             status_payload = json.dumps(
                 {
                     "generated": now_iso(),
@@ -1231,17 +1227,7 @@ class ChannelCopyService:
                 ensure_ascii=False,
                 indent=1,
             ).encode("utf-8")
-            status_existing = None
-            for child in drive.list_children(folder_id) or []:
-                if str(child.get("name") or "") == COPY_STATUS_FILENAME:
-                    status_existing = child.get("id")
-                    break
-            if status_existing:
-                drive.upload_bytes(
-                    COPY_STATUS_FILENAME, status_payload, folder_id, file_id=status_existing
-                )
-            else:
-                drive.upload_bytes(COPY_STATUS_FILENAME, status_payload, folder_id)
+            drive.upsert_bytes(COPY_STATUS_FILENAME, status_payload, folder_id)
         except Exception as exc:  # Drive being unreachable must not stop a copy
             _log.warning("copy state drive write failed: %s", type(exc).__name__)
         return result

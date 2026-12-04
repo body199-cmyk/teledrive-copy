@@ -405,10 +405,17 @@ class TransferManager:
         if not await self._wait_item(item.id):
             self._queue.try_transition(item.id, "Stopped")
             return
-        if self._is_channel_item(item) and not self._queue.claim(item.id):
-            # Another worker already took this row (a second run, or a restart
-            # that left the old loop alive). Exactly one worker may post a row.
-            return
+        if self._is_channel_item(item):
+            if not self._queue.claim(item.id):
+                # Another worker already took this row (a second run, or a
+                # restart that left the old loop alive). One worker per row.
+                return
+            # The claim moved the row to Downloading. Refresh the in-memory copy
+            # so a progress write cannot put the old state (Pending) back and
+            # leave the post unable to reach Uploaded.
+            fresh = db.get_item(item.id)
+            if fresh is not None:
+                item = fresh
 
         try:
             await self._do_item(item)
@@ -1058,9 +1065,13 @@ class TransferManager:
             raise RuntimeError("downloaded file missing")
 
         result = await service.post_staged(item, actual, staged)
-        self._queue.transition(item.id, "Verifying")
+        # The lecture is IN the destination now. Everything from here is
+        # bookkeeping, and none of it may fail the row: a state the machine
+        # refuses (a stale write left it Pending) is forced to Uploaded instead
+        # of turning a posted lecture into a failure the next run posts again.
+        self._queue.try_transition(item.id, "Verifying")
         service.record_success(item, result)
-        self._queue.transition(
+        self._queue.force_state(
             item.id,
             "Uploaded",
             upload_pct=100.0,
@@ -1070,7 +1081,11 @@ class TransferManager:
         self._reset_progress_throttle(item.id)
         PROGRESS.finish_item(item.id, ok=True)
         await service.gate_for(int(item.destination_chat_id or 0)).advance(int(item.dest_seq or 1))
-        state = service.persist_state()
+        try:
+            state = service.persist_state()
+        except Exception as exc:  # bookkeeping must never fail a posted lecture
+            _log.warning("copy state persist failed: %s", type(exc).__name__)
+            state = {}
         _log.info(
             "copy posted seq=%s msg=%s as %s dest_id=%s state_rows=%s",
             item.dest_seq,
@@ -1079,5 +1094,8 @@ class TransferManager:
             item.destination_chat_id,
             state.get("rows"),
         )
-        print("copy: " + service.status_line(), flush=True)
+        try:
+            print("copy: " + service.status_line(), flush=True)
+        except Exception as exc:  # a display line must never fail a posted lecture
+            _log.warning("copy status line failed: %s", type(exc).__name__)
 

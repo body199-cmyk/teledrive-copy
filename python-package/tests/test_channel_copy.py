@@ -710,3 +710,161 @@ def test_a_second_source_message_with_the_same_file_still_posts(tmp_path, monkey
 
     assert client.posts == [("video", 5615924620, "IMMUNOLOGY 2.mp4")]
     assert result["kind"] == "video"
+
+
+def test_the_state_snapshot_is_written_with_upsert_bytes(monkeypatch):
+    """upload_bytes has no file_id: the old call raised TypeError and was lost."""
+    calls = []
+
+    class FakeDrive:
+        def ensure_folder(self, name):
+            return "folder-1"
+
+        def upsert_bytes(self, name, data, parent_id):
+            calls.append((name, len(data), parent_id))
+            return "file-1"
+
+        def upload_bytes(self, *args, **kwargs):
+            raise AssertionError("persist_state must not call upload_bytes")
+
+    service = _service()
+    service.ctx.drive_client = FakeDrive()
+
+    result = service.persist_state()
+
+    names = [name for name, _, _ in calls]
+    assert "teledrive_copy_state.json" in names
+    assert result["drive_file_id"] == "file-1"
+
+
+def test_the_channel_upload_buffer_defaults_to_eight_files():
+    from teledrive.config import COPY_MAX_PENDING_FILES
+
+    assert COPY_MAX_PENDING_FILES == 8
+
+
+def test_a_bookkeeping_error_never_fails_a_posted_lecture(tmp_path, monkeypatch):
+    """The post already happened: a bookkeeping TypeError must not un-post it."""
+    from teledrive import transfer_manager as tm
+
+    class Gate:
+        async def advance(self, seq):
+            return None
+
+    class Service:
+        async def post_staged(self, item, path, staged):
+            return {"message_id": 99, "kind": "video"}
+
+        def record_success(self, item, result):
+            return None
+
+        def gate_for(self, chat):
+            return Gate()
+
+        def persist_state(self):
+            raise TypeError("unexpected keyword argument 'file_id'")
+
+        def status_line(self):
+            raise TypeError("boom")
+
+    class Queue:
+        def __init__(self):
+            self.states = []
+
+        def transition(self, item_id, state, **kwargs):
+            self.states.append(state)
+
+        try_transition = transition
+        force_state = transition
+
+    class Progress:
+        def finish_item(self, item_id, ok):
+            return None
+
+    item = _row(9, 9, state="Uploading", name="lecture 9.mp4")
+    path = tmp_path / "lecture 9.mp4"
+    path.write_bytes(b"x" * 24)
+
+    queue = Queue()
+    # channel_copy is resolved from the queue's context, not stored on the manager.
+    queue.ctx = SimpleNamespace(channel_copy=Service())
+    manager = object.__new__(tm.TransferManager)
+    manager._queue = queue
+    manager._progress_lock = __import__("threading").Lock()
+    manager._last_db_write = {}
+    monkeypatch.setattr(tm, "PROGRESS", Progress())
+
+    asyncio.run(manager._run_channel_upload(item, {"probe": None}, path))
+
+    assert queue.states[-1] == "Uploaded"
+
+
+def test_a_row_left_in_pending_still_ends_uploaded_after_a_post(tmp_path, monkeypatch):
+    """The live failure: 'illegal transition Pending -> Verifying' after a post."""
+    from teledrive import transfer_manager as tm
+    from teledrive.state_machine import can_transition
+
+    class Gate:
+        async def advance(self, seq):
+            return None
+
+    class Service:
+        async def post_staged(self, item, path, staged):
+            return {"message_id": 99, "kind": "video"}
+
+        def record_success(self, item, result):
+            return None
+
+        def gate_for(self, chat):
+            return Gate()
+
+        def persist_state(self):
+            return {}
+
+        def status_line(self):
+            return "copy: ok"
+
+    class Queue:
+        """Refuses illegal transitions exactly like the real machine."""
+
+        def __init__(self):
+            self.states = []
+            self.state = "Pending"
+
+        def transition(self, item_id, state, **kwargs):
+            if not can_transition(self.state, state):
+                raise RuntimeError(f"illegal transition {self.state} -> {state}")
+            self.state = state
+            self.states.append(state)
+
+        def try_transition(self, item_id, state, **kwargs):
+            if not can_transition(self.state, state):
+                return None
+            self.state = state
+            self.states.append(state)
+            return True
+
+        def force_state(self, item_id, state, **kwargs):
+            self.state = state
+            self.states.append(state)
+            return True
+
+    class Progress:
+        def finish_item(self, item_id, ok):
+            return None
+
+    item = _row(10, 10, state="Pending", name="lecture 10.mp4")
+    path = tmp_path / "lecture 10.mp4"
+    path.write_bytes(b"x" * 24)
+
+    queue = Queue()
+    queue.ctx = SimpleNamespace(channel_copy=Service())
+    manager = object.__new__(tm.TransferManager)
+    manager._queue = queue
+    manager._progress_lock = __import__("threading").Lock()
+    manager._last_db_write = {}
+    monkeypatch.setattr(tm, "PROGRESS", Progress())
+
+    asyncio.run(manager._run_channel_upload(item, {"probe": None}, path))
+
+    assert queue.state == "Uploaded"
