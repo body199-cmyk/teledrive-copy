@@ -391,6 +391,7 @@ class _PipelineClient(_FakeClient):
         super().__init__()
         self.uploads: list[dict] = []
         self.posts: list[tuple] = []
+        self.captions: list[str] = []
         self._next_id = 500
         self.size = size
 
@@ -401,11 +402,13 @@ class _PipelineClient(_FakeClient):
         return _Handle(Path(file_path).name)
 
     async def post_uploaded_video(self, chat, handle, filename, probe, caption=None, reply_to=None):
+        self.captions.append(str(caption or ""))
         self.posts.append(("video", int(chat), filename))
         self._next_id += 1
         return _Message(self._next_id, self.size, filename)
 
     async def post_uploaded_document(self, chat, handle, filename, caption=None, reply_to=None):
+        self.captions.append(str(caption or ""))
         self.posts.append(("document", int(chat), filename))
         self._next_id += 1
         return _Message(self._next_id, self.size, filename)
@@ -629,3 +632,81 @@ def test_the_gate_starts_at_the_lowest_unfinished_position():
 
 def test_an_empty_destination_starts_at_one():
     assert next_sequence(5615924620) == 1
+
+
+def test_every_posted_file_carries_its_lecture_name_as_the_caption(tmp_path, monkeypatch):
+    """He asked for it in his own words: no more nameless files in the channel."""
+    client = _PipelineClient(size=24)
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    item, path = _lecture(tmp_path, 4, 24, "IMMUNOLOGY 2.mp4")
+
+    asyncio.run(service.upload_item(item, path))
+
+    assert client.captions == ["IMMUNOLOGY 2.mp4"]
+
+
+def test_only_one_worker_can_claim_a_row():
+    db.upsert_item(_row(5, 5, state="Downloaded", name="lecture 5.mp4"))
+    states = ("Pending", "NeedsRetry", "Downloaded")
+    assert db.claim_item("item-5615924620-5", states, "Downloading") is True
+    # The claim STICKS: the row is in flight, so a second worker is refused.
+    assert db.claim_item("item-5615924620-5", states, "Downloading") is False
+
+
+class _PostedMessage:
+    def __init__(self, message_id: int, size: int, name: str) -> None:
+        self.id = message_id
+        self.document = _Document(size, name)
+        self.message = name
+
+
+class _DedupeClient(_PipelineClient):
+    """A destination that already holds one of our lectures."""
+
+    def __init__(self, size: int = 24, posted=None) -> None:
+        super().__init__(size)
+        self._posted = list(posted or [])
+
+    async def get_message(self, chat, message_id):
+        for message in self._posted:
+            if int(message.id) == int(message_id):
+                return message
+        return None
+
+    async def iter_channel_documents(self, chat, limit=None, newest=False):
+        for message in self._posted:
+            yield message
+
+
+def test_a_row_already_in_the_channel_is_not_posted_again(tmp_path, monkeypatch):
+    """Layer two: the destination itself is checked before a post."""
+    already = _PostedMessage(9, 24, "IMMUNOLOGY 2.mp4")
+    client = _DedupeClient(size=24, posted=[already])
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    item, path = _lecture(tmp_path, 6, 24, "IMMUNOLOGY 2.mp4")
+    item.destination_message_id = 9
+
+    result = asyncio.run(service.upload_item(item, path))
+
+    assert client.posts == []
+    assert result["message_id"] == 9
+    assert result["kind"] == "existing"
+
+
+def test_a_second_source_message_with_the_same_file_still_posts(tmp_path, monkeypatch):
+    """Mirror the source: two source messages carrying one file both appear."""
+    already = _PostedMessage(9, 24, "IMMUNOLOGY 2.mp4")
+    client = _DedupeClient(size=24, posted=[already])
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    # The message above is already recorded by ANOTHER row (source msg 6).
+    other = _row(6, 6, state="Uploaded", name="IMMUNOLOGY 2.mp4", dest_message_id=9)
+    db.upsert_item(other)
+    item, path = _lecture(tmp_path, 7, 24, "IMMUNOLOGY 2.mp4")
+
+    result = asyncio.run(service.upload_item(item, path))
+
+    assert client.posts == [("video", 5615924620, "IMMUNOLOGY 2.mp4")]
+    assert result["kind"] == "video"

@@ -34,6 +34,7 @@ from typing import Any, Iterable, Optional
 from . import database as db
 from .channel_index import IndexEntry, build_index_parts, publish_index
 from .config import (
+    COPY_DEDUPE_SCAN,
     COPY_INDEX_REFRESH_EVERY,
     COPY_INDEX_REFRESH_SECONDS,
     COPY_STAGE_MAX_BYTES,
@@ -178,6 +179,27 @@ class StagingBudget:
                 await asyncio.wait_for(self._room.wait(), timeout=0.25)
             except asyncio.TimeoutError:
                 continue
+
+
+def message_matches(message: Any, name: str, size: int) -> bool:
+    """True when this destination message IS the file we were about to post."""
+    document = getattr(message, "document", None)
+    if document is None:
+        return False
+    remote_size = _row_int(getattr(document, "size", 0))
+    if size and remote_size and remote_size != size:
+        return False
+    remote_name = ""
+    for attribute in getattr(document, "attributes", []) or []:
+        if type(attribute).__name__ == "DocumentAttributeFilename":
+            remote_name = str(getattr(attribute, "file_name", "") or "")
+            break
+    caption = str(getattr(message, "message", "") or "")
+    if name and remote_name and remote_name != name:
+        return False
+    if name and caption and caption != name:
+        return False
+    return bool(remote_size or remote_name or caption)
 
 
 def free_disk_bytes(path: Any) -> int | None:
@@ -711,25 +733,95 @@ class ChannelCopyService:
         chat_id = int(item.destination_chat_id or 0)
         if not chat_id:
             raise TeleDriveError("row has no destination channel", "err.channel_no_dest")
+        probe = staged["probe"]
+        name = str(staged["name"])
+        # The caption IS the lecture name: a channel of unnamed files is useless
+        # to browse, so every posted file carries the name it has in the source.
+        caption = name
+        existing = await self.already_posted(item, path, name)
+        if existing:
+            _log.warning(
+                "seq=%s is already in the destination as msg %s; not posting again",
+                item.dest_seq,
+                existing,
+            )
+            db.add_event(
+                item.id,
+                "copy",
+                "already posted",
+                {"destination_message_id": existing},
+            )
+            return {
+                "message_id": existing,
+                "kind": "existing",
+                "remote_size": int(item.size_bytes or 0),
+                "remote_name": name,
+                "caption": caption,
+                "probe": probe.as_dict(),
+            }
         if self.staged_is_stale(staged):
             _log.warning("staged file for seq=%s went stale; re-uploading", item.dest_seq)
             staged = await self.stage_upload(item, path)
-        probe = staged["probe"]
-        name = str(staged["name"])
-        caption = f"{item.dest_seq}. {name}" if item.dest_seq else name
+            probe = staged["probe"]
+            name = str(staged["name"])
+            caption = name
         if staged["kind"] == "video":
             message = await client.post_uploaded_video(
-                chat_id, staged["file"], name, probe, caption=None
+                chat_id, staged["file"], name, probe, caption=caption
             )
             kind = "video"
         else:
             message = await client.post_uploaded_document(
-                chat_id, staged["file"], name, caption=None
+                chat_id, staged["file"], name, caption=caption
             )
             kind = "document"
         result = self._verify_posted(item, path, message, kind, caption, probe)
         self.staging_budget.release(str(path))
         return result
+
+    async def already_posted(
+        self, item: MediaItem, path: Path, name: str = ""
+    ) -> int:
+        """The destination message id when this row is already in the channel.
+
+        Matching is per SOURCE MESSAGE, never per name or size alone: if the
+        source channel really carries the same file twice, both must appear in
+        the destination. A destination message already recorded by ANOTHER row
+        belongs to that row and is never adopted here.
+        """
+        client = self._telegram()
+        chat_id = int(item.destination_chat_id or 0)
+        if not chat_id:
+            return 0
+        label = name or item.original_name or (path.name if path else "")
+        size = int(item.size_bytes or 0)
+        if not size and path is not None and path.exists():
+            size = path.stat().st_size
+        if int(item.destination_message_id or 0):
+            try:
+                message = await client.get_message(chat_id, int(item.destination_message_id))
+            except Exception as exc:  # a lost id is what the scan below is for
+                _log.warning("destination id check failed: %s", type(exc).__name__)
+                message = None
+            if message is not None and message_matches(message, label, size):
+                return int(getattr(message, "id", 0) or 0)
+        claimed = {
+            int(row.destination_message_id)
+            for row in db.items_for_destination(chat_id)
+            if int(row.destination_message_id or 0) and row.id != item.id
+        }
+        try:
+            async for message in client.iter_channel_documents(
+                chat_id, limit=COPY_DEDUPE_SCAN, newest=True
+            ):
+                mid = int(getattr(message, "id", 0) or 0)
+                if not mid or mid in claimed:
+                    continue
+                if message_matches(message, label, size):
+                    return mid
+        except Exception as exc:
+            _log.warning("destination dedupe scan failed: %s", type(exc).__name__)
+        return 0
 
     def _verify_posted(
         self,

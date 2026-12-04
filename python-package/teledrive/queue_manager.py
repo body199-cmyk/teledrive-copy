@@ -73,6 +73,17 @@ class QueueManager:
     def pending(self) -> list[MediaItem]:
         return db.items_in_states(["Pending", "NeedsRetry", "Downloaded"])
 
+    CLAIMABLE_STATES = ("Pending", "NeedsRetry", "Downloaded")
+
+    def claim(self, item_id: str) -> bool:
+        """Take one row for exactly one worker; False means someone else has it.
+
+        The row moves into the in-flight state in the same conditional UPDATE, so
+        the claim STICKS: a second worker, or a second run left alive by a
+        restart, finds it in-flight and is refused.
+        """
+        return db.claim_item(item_id, self.CLAIMABLE_STATES, "Downloading")
+
     def active(self) -> list[MediaItem]:
         return db.items_in_states(["Downloading", "Uploading"])
 

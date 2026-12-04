@@ -185,6 +185,10 @@ COPY_STAGE_MIN_FREE_BYTES = _bounded_env_int(
     "TELEDRIVE_COPY_MIN_FREE_BYTES", 2 * 1024**3, 64 * 1024**2, 40 * 1024**3
 )
 COPY_MAX_PENDING_FILES = _bounded_env_int("TELEDRIVE_COPY_PENDING_FILES", 2, 1, 8)
+# Before posting, the newest N destination messages are checked for a row
+# whose recorded message id was lost. A bulk run must never post a lecture
+# twice because a restart dropped that id.
+COPY_DEDUPE_SCAN = _bounded_env_int("TELEDRIVE_COPY_DEDUPE_SCAN", 50, 5, 500)
 COPY_INDEX_REFRESH_EVERY = _bounded_env_int("TELEDRIVE_COPY_INDEX_EVERY", 25, 1, 500)
 COPY_INDEX_REFRESH_SECONDS = _bounded_env_int("TELEDRIVE_COPY_INDEX_SECONDS", 600, 30, 86400)
 

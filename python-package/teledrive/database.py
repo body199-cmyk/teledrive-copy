@@ -186,6 +186,40 @@ def list_items(state: str | None = None, limit: int = 500) -> list[MediaItem]:
         return [_row_to_item(r) for r in rows]
 
 
+def claim_item(item_id: str, claimable: Iterable[str], to_state: str = "") -> bool:
+    """Atomically take a row: exactly ONE caller can win this update.
+
+    The state machine keeps ownership of states; this is the claim that decides
+    WHICH worker may touch the row. Two runs (a restart that left the old loop
+    alive, or a second Start) would otherwise both take the same row and post it
+    twice. The conditional UPDATE is the compare-and-set: the loser sees zero
+    rows changed and stops.
+    """
+    states = tuple(str(state) for state in claimable)
+    if not states:
+        return False
+    target = str(to_state or "")
+    with cursor() as cur:
+        row = cur.execute(
+            "SELECT state FROM media_items WHERE id = ?", (str(item_id),)
+        ).fetchone()
+        if row is None or row["state"] not in states:
+            return False
+        if target:
+            result = cur.execute(
+                "UPDATE media_items SET state = ?, attempts = attempts + 1, updated_at = ?"
+                " WHERE id = ? AND state = ?",
+                (target, now_iso(), str(item_id), row["state"]),
+            )
+        else:
+            result = cur.execute(
+                "UPDATE media_items SET attempts = attempts + 1, updated_at = ?"
+                " WHERE id = ? AND state = ?",
+                (now_iso(), str(item_id), row["state"]),
+            )
+        return int(result.rowcount or 0) == 1
+
+
 def items_in_states(states: Iterable[str]) -> list[MediaItem]:
     states = list(states)
     if not states:

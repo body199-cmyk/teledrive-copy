@@ -823,7 +823,9 @@ class TelegramService:
 
     # ---- channel destination: reading a source channel, posting to a target ----
 
-    async def iter_channel_documents(self, chat: Any, limit: Optional[int] = None):
+    async def iter_channel_documents(
+        self, chat: Any, limit: Optional[int] = None, newest: bool = False
+    ):
         """Yield the documents of a channel oldest-first, in message-id order.
 
         ``reverse=True`` is what makes the order oldest-to-newest; the copy
@@ -835,7 +837,9 @@ class TelegramService:
         # one source channel: the copy would have looked complete and dropped
         # lectures. Walking every message and keeping the ones with a document
         # returns all of them (verified: 269 = 268 mp4 + 1 pdf).
-        async for message in self.client.iter_messages(chat, limit=limit, reverse=True):
+        async for message in self.client.iter_messages(
+            chat, limit=limit, reverse=not newest
+        ):
             if getattr(message, "document", None) is not None:
                 yield message
 

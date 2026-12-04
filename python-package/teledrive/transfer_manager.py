@@ -57,6 +57,8 @@ class TransferManager:
         self._tg_sema: Optional[asyncio.Semaphore] = None
         self._upload_sema: Optional[asyncio.Semaphore] = None
         self._copy_sema: Optional[asyncio.Semaphore] = None
+        self._run_lock = threading.Lock()
+        self._run_active = False
         # M26-T01 / RC-1: pause(), resume() and stop() are called from the
         # Gradio request thread while run() lives on the AsyncRuntime thread.
         # asyncio.Event is NOT thread-safe across loops/threads, so a resume
@@ -329,6 +331,19 @@ class TransferManager:
         ]
 
     async def run(self) -> None:
+        """Single-flight: a second concurrent run would claim the same rows."""
+        with self._run_lock:
+            if self._run_active:
+                _log.warning("a transfer run is already active; refusing a second")
+                return
+            self._run_active = True
+        try:
+            await self._run_once()
+        finally:
+            with self._run_lock:
+                self._run_active = False
+
+    async def _run_once(self) -> None:
         """Drain the queue: keep picking up newly enqueued work until empty.
 
         A single snapshot is never taken; items enqueued while the run is in
@@ -390,6 +405,10 @@ class TransferManager:
         if not await self._wait_item(item.id):
             self._queue.try_transition(item.id, "Stopped")
             return
+        if self._is_channel_item(item) and not self._queue.claim(item.id):
+            # Another worker already took this row (a second run, or a restart
+            # that left the old loop alive). Exactly one worker may post a row.
+            return
 
         try:
             await self._do_item(item)
@@ -450,13 +469,19 @@ class TransferManager:
         temp = temp_path_for(item.id, safe)
 
         current = db.get_item(item.id)
-        if current is not None and current.state == "Downloaded":
+        # "Downloading" is the claim state: a row another worker claimed has its
+        # bytes either complete (reuse them) or absent (download them).
+        if current is not None and current.state in ("Downloaded", "Downloading"):
             # A previous run (or a failed upload) already downloaded this file.
             # Re-downloading it would throw away gigabytes of valid work.
             expected = int(item.size_bytes or 0)
             if temp.exists() and (expected <= 0 or temp.stat().st_size == expected):
                 item.temp_path = str(temp)
-                db.upsert_item(item)
+                # Persist the CURRENT row: writing the captured object back would
+                # undo the claim and make the row claimable by a second worker.
+                fresh = db.get_item(item.id) or item
+                fresh.temp_path = str(temp)
+                db.upsert_item(fresh)
                 PROGRESS.start_item(item.id, safe, item.size_bytes, phase="download")
                 if item.size_bytes:
                     PROGRESS.update(item.id, int(item.size_bytes), phase="download")
@@ -537,7 +562,10 @@ class TransferManager:
         most one chunk before catching a duplicate in ``Pending -> Skipped``
         without downloading gigabytes from Telegram first.
         """
-        if self.drive is None:
+        if self.drive is None or self._is_channel_item(item):
+            # A channel copy must never be skipped because DRIVE already holds
+            # the file: the two destinations are independent, and the channel
+            # post has its own dedupe against the destination channel.
             return None
         try:
             def runner():
@@ -736,7 +764,7 @@ class TransferManager:
         item.temp_path = str(temp)
         db.upsert_item(item)
 
-        self._queue.transition(item.id, "Downloading")
+        self._queue.try_transition(item.id, "Downloading")
         PROGRESS.start_item(item.id, safe, item.size_bytes, phase="download")
 
         def dl_cb(current: int, total: int) -> None:
@@ -940,7 +968,7 @@ class TransferManager:
                 # it runs N-wide across different files; only the post has to be
                 # in source order, and posting a staged file is fast.
                 if not staged or service.staged_is_stale(staged):
-                    self._queue.transition(item.id, "Uploading")
+                    self._queue.try_transition(item.id, "Uploading")
                     staged = await self._stage_channel_item(item, service, actual)
                 await gate.wait_turn(int(item.dest_seq or 1))
                 await self._run_channel_upload(item, staged, actual)
