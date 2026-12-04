@@ -830,11 +830,12 @@ class TelegramService:
         engine relies on it so the destination mirrors the source exactly.
         """
         assert self.client
-        from telethon.tl.types import InputMessagesFilterDocument
-
-        async for message in self.client.iter_messages(
-            chat, limit=limit, reverse=True, filter=InputMessagesFilterDocument()
-        ):
+        # NO server-side filter. Telegram's InputMessagesFilterDocument excludes
+        # whatever it classes as video, which silently hid 170 of 269 files in
+        # one source channel: the copy would have looked complete and dropped
+        # lectures. Walking every message and keeping the ones with a document
+        # returns all of them (verified: 269 = 268 mp4 + 1 pdf).
+        async for message in self.client.iter_messages(chat, limit=limit, reverse=True):
             if getattr(message, "document", None) is not None:
                 yield message
 

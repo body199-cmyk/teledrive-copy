@@ -484,8 +484,11 @@ class ChannelCopyService:
             )
         wanted = {int(i) for i in message_ids} if message_ids else None
         messages = self.ctx.aio.run(self._collect_messages(client, source_ref.chat_id))
+        # Keyed on the PAIR, not on the message id alone: a destination that
+        # ever receives two sources would otherwise skip a lecture because a
+        # different channel happened to use the same message id.
         existing = {
-            item.message_id
+            (int(item.chat_id), int(item.message_id))
             for item in db.items_for_destination(dest_ref.chat_id)
         }
         items: list[MediaItem] = []
@@ -496,7 +499,7 @@ class ChannelCopyService:
             if wanted is not None and message_id not in wanted:
                 continue
             seq += 1
-            if message_id in existing:
+            if (int(source_ref.chat_id), message_id) in existing:
                 skipped += 1
                 continue
             document = getattr(message, "document", None)
@@ -550,6 +553,74 @@ class ChannelCopyService:
             "source": source_ref.as_dict(),
             "destination": dest_ref.as_dict(),
             "total_source_files": seq,
+        }
+
+    def seed_done(
+        self,
+        source: str,
+        destination: str,
+        source_message_id: int,
+        destination_message_id: int,
+        dest_seq: int = 0,
+        name: str = "",
+        size_bytes: int = 0,
+    ) -> dict[str, Any]:
+        """Record a lecture that is already in the destination as copied.
+
+        A destination channel can already hold an adopted copy of a source
+        message. Seeding it as done is the supported way to tell the copy that
+        it is there, so enqueue skips it instead of posting a duplicate.
+        """
+        source_ref = self._resolve_ref(source)
+        dest_ref = self._resolve_ref(destination)
+        mid = int(source_message_id)
+        key = source_key(source_ref.chat_id, mid)
+        with db.cursor() as cursor:
+            row = cursor.execute(
+                "SELECT id FROM media_items WHERE source_key = ?"
+                " AND destination_kind = ? AND destination_chat_id = ?",
+                (key, DESTINATION_TELEGRAM, dest_ref.chat_id),
+            ).fetchone()
+        if row is not None:
+            return {
+                "seeded": False,
+                "reason": "a row for this source message already exists",
+                "item_id": str(row["id"]),
+            }
+        label = name or f"{source_ref.chat_id}_{mid}"
+        item = MediaItem(
+            id=f"seed-{dest_ref.chat_id}-{mid}",
+            source_key=key,
+            chat_id=source_ref.chat_id,
+            chat_title=source_ref.title,
+            message_id=mid,
+            original_name=label,
+            safe_name=sanitize_filename(label),
+            size_bytes=int(size_bytes or 0),
+            state="Uploaded",
+            destination_kind=DESTINATION_TELEGRAM,
+            destination_chat_id=dest_ref.chat_id,
+            destination_title=dest_ref.title,
+            destination_message_id=int(destination_message_id or 0),
+            dest_seq=int(dest_seq or 0),
+        )
+        db.upsert_item(item)
+        db.add_event(
+            item.id,
+            "copy",
+            "seeded as done",
+            {
+                "source_message_id": mid,
+                "destination_message_id": int(destination_message_id or 0),
+                "seq": int(dest_seq or 0),
+            },
+        )
+        return {
+            "seeded": True,
+            "item_id": item.id,
+            "dest_seq": item.dest_seq,
+            "source": source_ref.as_dict(),
+            "destination": dest_ref.as_dict(),
         }
 
     # ---- order gate --------------------------------------------------------

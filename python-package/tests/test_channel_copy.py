@@ -592,3 +592,29 @@ def test_the_posted_video_carries_streaming_attributes_and_the_real_name():
     assert kinds["DocumentAttributeVideo"].supports_streaming is True
     assert (kinds["DocumentAttributeVideo"].w, kinds["DocumentAttributeVideo"].h) == (1280, 720)
     assert kinds["DocumentAttributeFilename"].file_name == "lecture 1.mp4"
+
+
+def test_seeding_a_row_as_done_stops_it_being_copied_again(monkeypatch):
+    """Dr ta7 msg 8 already holds src msg 2; seeding it keeps it out of the run."""
+    db.upsert_item(_row(1, 1, state="Uploaded", dest_message_id=501))
+    service = _service()
+    ref = SimpleNamespace(
+        chat_id=5615924620,
+        title="Dr ta7",
+        can_post=True,
+        as_dict=lambda: {"chat_id": 5615924620},
+    )
+    monkeypatch.setattr(service, "_resolve_ref", lambda value: ref)
+
+    seeded = service.seed_done(
+        5615924620, 5615924620, 2, 8, dest_seq=1, name="IMMUNOLOGY 1.mp4", size_bytes=100
+    )
+
+    assert seeded["seeded"] is True
+    assert destination_counts(5615924620)["done"] == 2
+    rows = db.items_for_destination(5615924620)
+    seeded_row = [row for row in rows if int(row.message_id) == 2][0]
+    assert seeded_row.state == "Uploaded"
+    assert int(seeded_row.destination_message_id) == 8
+    # Seeding the same one twice is refused rather than duplicated.
+    assert service.seed_done(5615924620, 5615924620, 2, 8)["seeded"] is False
