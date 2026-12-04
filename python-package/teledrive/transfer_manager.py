@@ -941,10 +941,6 @@ class TransferManager:
                 # in source order, and posting a staged file is fast.
                 if not staged or service.staged_is_stale(staged):
                     self._queue.transition(item.id, "Uploading")
-                    # Keep THIS object honest: the upload progress callback
-                    # persists it, and a stale state here would write the row
-                    # back as "Downloaded" and hide the upload from the panel.
-                    item.state = "Uploading"
                     staged = await self._stage_channel_item(item, service, actual)
                 await gate.wait_turn(int(item.dest_seq or 1))
                 await self._run_channel_upload(item, staged, actual)
@@ -1004,7 +1000,14 @@ class TransferManager:
             self._raise_if_interrupted(item.id)
             PROGRESS.update(item.id, current, phase="upload")
             if self._should_persist(item.id, force=False):
-                db.upsert_item(item)
+                # Re-read before persisting. The object captured before the
+                # upload began still says "Downloaded", so writing it back here
+                # flipped the row out of "Uploading" and hid the upload from the
+                # panel while it was running.
+                fresh = db.get_item(item.id)
+                if fresh is not None:
+                    fresh.upload_pct = (100.0 * current / total) if total else 0.0
+                    db.upsert_item(fresh)
 
         # Hold this file back while the staged pile is at its cap: staging more
         # than the disk can carry is what would kill a 275 GB run halfway.
