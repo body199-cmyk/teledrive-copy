@@ -307,6 +307,55 @@ def test_reconcile_never_claims_one_message_twice():
     assert sorted(claimed) == [0, 700]
 
 
+def test_reconcile_keeps_matching_after_an_unposted_earlier_row():
+    """F-01: one unposted earlier row must not stop later rows being adopted."""
+    db.upsert_item(_row(1, 1, state="Uploaded", dest_message_id=501))
+    db.upsert_item(_row(2, 2, state="Pending", name="lecture 2.mp4"))  # never reached the channel
+    db.upsert_item(_row(3, 3, state="Pending"))
+    messages = [
+        _Message(501, 100, "lecture 1.mp4"),
+        _Message(502, 100, "lecture 3.mp4"),  # landed before the kill, row never updated
+    ]
+    service = _service(messages)
+    result = service.reconcile_destination(5615924620)
+    assert result["adopted"] == 1
+    assert db.get_item("item-5615924620-3").destination_message_id == 502
+    assert db.get_item("item-5615924620-2").destination_message_id == 0
+
+
+def test_duplicate_check_finds_a_post_older_than_the_scan_window(tmp_path, monkeypatch):
+    """F-02: the stored source message id finds the copy even beyond the newest 50."""
+    old = _PostedMessage(9, 24, "IMMUNOLOGY 2.mp4")
+    newer = [_PostedMessage(10 + i, 24, f"other {i}.mp4") for i in range(60)]
+    client = _WindowClient([old, *newer])
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    # The row for source message 2 already recorded its destination id ...
+    db.upsert_item(_row(2, 2, state="Uploaded", name="IMMUNOLOGY 2.mp4", dest_message_id=9))
+    # ... but this in-memory copy was loaded before that write.
+    item, path = _lecture(tmp_path, 2, 24, "IMMUNOLOGY 2.mp4")
+
+    result = asyncio.run(service.upload_item(item, path))
+
+    assert client.posts == []
+    assert result["kind"] == "existing"
+    assert result["message_id"] == 9
+
+
+def test_a_different_file_with_the_same_name_and_size_is_not_skipped(tmp_path, monkeypatch):
+    """F-02: name and size alone never prove that a channel message is our file."""
+    already = _PostedMessage(9, 24, "IMMUNOLOGY 2.mp4")  # a different source file, no row claims it
+    client = _WindowClient([already])
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    item, path = _lecture(tmp_path, 7, 24, "IMMUNOLOGY 2.mp4")
+
+    result = asyncio.run(service.upload_item(item, path))
+
+    assert client.posts == [("video", 5615924620, "IMMUNOLOGY 2.mp4")]
+    assert result["kind"] == "video"
+
+
 def test_status_line_reports_progress_and_last_source_message():
     db.upsert_item(_row(1, 1, state="Uploaded", dest_message_id=501))
     db.upsert_item(_row(2, 2, state="Pending"))
@@ -677,6 +726,25 @@ class _DedupeClient(_PipelineClient):
 
     async def iter_channel_documents(self, chat, limit=None, newest=False):
         for message in self._posted:
+            yield message
+
+
+class _WindowClient(_PipelineClient):
+    """A destination whose scan only sees the newest ``limit`` messages, as Telegram does."""
+
+    def __init__(self, posted, size: int = 24) -> None:
+        super().__init__(size)
+        self._posted = list(posted)
+
+    async def get_message(self, chat, message_id):
+        for message in self._posted:
+            if int(message.id) == int(message_id):
+                return message
+        return None
+
+    async def iter_channel_documents(self, chat, limit=None, newest=False):
+        window = list(reversed(self._posted)) if newest else list(self._posted)
+        for message in window[: int(limit or len(window))]:
             yield message
 
 
