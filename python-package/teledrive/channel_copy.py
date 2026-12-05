@@ -984,6 +984,7 @@ class ChannelCopyService:
                 chat_id,
                 parts,
                 previous_bottom_ids=state.get("bottom_ids", []),
+                previous_pinned_ids=state.get("pinned_ids", []),
                 pin=True,
             )
         )
