@@ -342,6 +342,20 @@ def test_supervise_restarts_a_pending_copy_that_is_not_running():
     assert calls["n"] == 1
 
 
+def test_auto_resume_while_paused_starts_nothing_and_says_why():
+    """F-05: re-running the launch cells must not resume a copy the operator paused."""
+    db.upsert_item(_row(41, 1, state="Pending"))
+    service = _service()
+    queue = service.ctx.queue_manager
+    started = []
+    queue.start_selected = lambda item_ids=None: started.append(item_ids) or {"status": "running", "started": 1}
+    queue.status_label = lambda: "paused"
+    out = service.auto_resume()
+    assert started == []
+    assert out["resumed"] is False
+    assert out["reason"] == "operator-paused"
+
+
 def test_supervise_flags_a_silent_run_and_stops_it_on_the_second_strike():
     item = _row(41, 1, state="Uploading")
     db.upsert_item(item)
