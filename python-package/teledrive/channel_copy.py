@@ -1437,6 +1437,10 @@ class ChannelCopyService:
         """
         if not getattr(self.ctx.telegram_auth, "authorized", False):
             return {"resumed": False, "reason": "telegram-not-connected"}
+        # The operator's pause holds: re-running the launch cells must not
+        # start a copy that was paused on purpose.
+        if self.ctx.queue_manager.status_label() == "paused":
+            return {"resumed": False, "reason": "operator-paused"}
         restore = self.restore_state()
         with db.cursor() as cursor:
             pending = cursor.execute(
