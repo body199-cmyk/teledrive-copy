@@ -905,7 +905,7 @@ def test_next_row_stages_even_when_the_staging_budget_is_full(monkeypatch):
     waited = []
 
     class Budget:
-        async def wait_for_room(self, size):
+        async def wait_for_room(self, size, interrupted=None):
             waited.append(size)
 
     class Svc:
@@ -914,7 +914,7 @@ def test_next_row_stages_even_when_the_staging_budget_is_full(monkeypatch):
         def gate_for(self, _chat):
             return channel_copy.OrderGate(next_seq=161)
 
-        async def stage_upload(self, item, actual, progress_cb=None):
+        async def stage_upload(self, item, actual, progress_cb=None, interrupted=None):
             return {"ok": True}
 
     manager = TransferManager(object(), None, "folder", queue=QueueManager())
@@ -995,3 +995,36 @@ def test_part_workers_default_is_off():
     from teledrive.config import COPY_PART_WORKERS
 
     assert COPY_PART_WORKERS == 1
+
+
+# ---- audit low F-15 (written before the fix) -----------------------------------
+
+
+def test_a_stop_during_the_wait_for_staging_room_aborts_the_row():
+    """F-15: a Stop pressed while the row waits for staging room must end the wait."""
+    from teledrive.errors import TransferStopped  # noqa: PLC0415
+    from teledrive.queue_manager import QueueManager  # noqa: PLC0415
+    from teledrive.transfer_manager import TransferManager  # noqa: PLC0415
+
+    budget = StagingBudget(max_bytes=100, min_free_bytes=0)
+    budget.reserve("busy", 90)
+
+    class Svc:
+        staging_budget = budget
+
+        def gate_for(self, _chat):
+            return channel_copy.OrderGate(next_seq=161)
+
+        async def stage_upload(self, item, actual, progress_cb=None, interrupted=None):
+            raise AssertionError("a stopped row must not stage")
+
+    manager = TransferManager(object(), None, "folder", queue=QueueManager())
+    manager._stop.set()
+    item = SimpleNamespace(id="stop-me", dest_seq=165, destination_chat_id=1, size_bytes=50)
+    with pytest.raises(TransferStopped):
+        asyncio.run(
+            asyncio.wait_for(
+                manager._stage_channel_item(item, Svc(), Path("/nonexistent/stop-me")),
+                timeout=2,
+            )
+        )

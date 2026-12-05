@@ -167,14 +167,20 @@ class StagingBudget:
         self._staged = max(0, self._staged - size)
         self._room.set()
 
-    async def wait_for_room(self, size: int) -> None:
+    async def wait_for_room(self, size: int, interrupted: Any = None) -> None:
         """Block while staging this file would push the pile past the cap.
 
         A single file larger than the whole cap is staged anyway (the pile is
         empty by then), so one huge lecture can never deadlock the run.
+
+        ``interrupted`` is checked on every pass of the wait. It raises when the
+        operator stopped or paused, so a Stop ends the wait instead of waiting
+        for room that may never come.
         """
         size = max(0, int(size))
         while self._staged > 0 and self._staged + size > self.max_bytes:
+            if interrupted is not None:
+                interrupted()
             self._room.clear()
             try:
                 await asyncio.wait_for(self._room.wait(), timeout=0.25)
@@ -775,7 +781,12 @@ class ChannelCopyService:
         self.staging_budget.release(str(path))
 
     async def stage_upload(
-        self, item: MediaItem, path: Path, progress_cb: Any = None, workers: int | None = None
+        self,
+        item: MediaItem,
+        path: Path,
+        progress_cb: Any = None,
+        workers: int | None = None,
+        interrupted: Any = None,
     ) -> dict[str, Any]:
         """Push the bytes to Telegram WITHOUT posting a message.
 
@@ -787,7 +798,7 @@ class ChannelCopyService:
         probe = probe_media(path)
         name = item.original_name or path.name
         size = path.stat().st_size if path.exists() else int(item.size_bytes or 0)
-        await self.staging_budget.wait_for_room(size)
+        await self.staging_budget.wait_for_room(size, interrupted)
         streams = self.staging_budget.workers(
             COPY_UPLOAD_WORKERS if workers is None else workers,
             free_bytes=free_disk_bytes(path),
