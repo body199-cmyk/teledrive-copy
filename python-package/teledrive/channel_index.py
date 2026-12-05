@@ -59,9 +59,9 @@ def message_link(chat_id: int, message_id: int, username: str | None = None) -> 
     handle = str(username or "").strip().lstrip("@")
     if handle:
         return f"https://t.me/{handle}/{int(message_id)}"
-    internal = str(int(chat_id)).lstrip("-")
-    if internal.startswith("100") and len(internal) > 3:
-        internal = internal[3:]
+    text = str(int(chat_id))
+    # Only a -100 supergroup or channel id carries the 100 marker to strip.
+    internal = text[4:] if text.startswith("-100") and len(text) > 4 else text.lstrip("-")
     return f"https://t.me/c/{internal}/{int(message_id)}"
 
 
