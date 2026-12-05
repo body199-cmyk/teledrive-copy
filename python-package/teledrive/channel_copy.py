@@ -883,9 +883,11 @@ class ChannelCopyService:
             return 0
         try:
             message = await client.get_message(chat_id, stored_id)
-        except Exception as exc:  # a lost id just means the copy is posted again
+        except Exception as exc:
+            # Only "message not found" (None below) means the copy is gone and
+            # may be posted again. A failed lookup must not repost the file.
             _log.warning("destination id check failed: %s", type(exc).__name__)
-            return 0
+            raise
         if message is not None and getattr(message, "document", None) is not None:
             return int(getattr(message, "id", 0) or 0)
         return 0

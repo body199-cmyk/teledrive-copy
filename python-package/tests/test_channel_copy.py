@@ -356,6 +356,18 @@ def test_a_different_file_with_the_same_name_and_size_is_not_skipped(tmp_path, m
     assert result["kind"] == "video"
 
 
+def test_a_failed_lookup_of_the_stored_message_never_reposts(tmp_path, monkeypatch):
+    """F-02 review: a lookup that raises must stop the upload, never post a second copy."""
+    client = _LostLookupClient([_PostedMessage(9, 24, "OLD.mp4")])
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    item, path = _lecture(tmp_path, 6, 24, "OLD.mp4")
+    item.destination_message_id = 9
+    with pytest.raises(Exception):
+        asyncio.run(service.upload_item(item, path))
+    assert client.posts == []
+
+
 def test_status_line_reports_progress_and_last_source_message():
     db.upsert_item(_row(1, 1, state="Uploaded", dest_message_id=501))
     db.upsert_item(_row(2, 2, state="Pending"))
@@ -746,6 +758,11 @@ class _WindowClient(_PipelineClient):
         window = list(reversed(self._posted)) if newest else list(self._posted)
         for message in window[: int(limit or len(window))]:
             yield message
+
+
+class _LostLookupClient(_WindowClient):
+    async def get_message(self, chat, message_id):
+        raise ConnectionError("network dropped")
 
 
 def test_a_row_already_in_the_channel_is_not_posted_again(tmp_path, monkeypatch):
