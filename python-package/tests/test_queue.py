@@ -34,3 +34,23 @@ def test_priority():
     QUEUE.set_priority(it.id, 1)
     items = db.list_items()
     assert items[0].id == it.id
+
+
+def test_recover_in_flight_requeues_rows_a_stop_left_behind():
+    """F-04: Downloading/Uploading/Verifying rows with no worker are re-queued."""
+    ids = []
+    for n, state in enumerate(("Downloading", "Uploading", "Verifying"), start=40):
+        it = QUEUE.enqueue(_mk(f"tg:1:{n}:rec", name=f"rec{n}.bin"))
+        row = db.get_item(it.id)
+        row.state = state
+        db.upsert_item(row)
+        ids.append(it.id)
+    done = QUEUE.enqueue(_mk("tg:1:49:rec", name="rec49.bin"))
+    row = db.get_item(done.id)
+    row.state = "Uploaded"
+    db.upsert_item(row)
+
+    assert QUEUE.recover_in_flight() == 3
+    assert all(db.get_item(i).state == "NeedsRetry" for i in ids)
+    assert db.get_item(done.id).state == "Uploaded"
+    assert {i.id for i in QUEUE.pending()} >= set(ids)
