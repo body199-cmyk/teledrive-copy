@@ -95,10 +95,18 @@ class AsyncRuntime:
 
     # ---- submission ----
 
+    def on_loop_thread(self) -> bool:
+        """True when the caller is already running on the shared loop.
+
+        Blocking on this loop from this thread deadlocks, so a caller that gets
+        True must await the coroutine (or use ``schedule``) instead of ``run``.
+        """
+        return self._thread is not None and threading.current_thread() is self._thread
+
     def submit(self, coro: Coroutine[Any, Any, Any] | Awaitable[Any]) -> "Future[Any]":
         """Schedule a coroutine on the shared loop; returns a concurrent Future."""
         loop = self.loop
-        if threading.current_thread() is self._thread:
+        if self.on_loop_thread():
             raise AsyncRuntimeError("submit() called from inside the runtime loop")
         return asyncio.run_coroutine_threadsafe(coro, loop)
 
@@ -119,7 +127,7 @@ class AsyncRuntime:
         external callers.
         """
         loop = self.loop
-        if threading.current_thread() is self._thread:
+        if self.on_loop_thread():
             return loop.create_task(coro)
         return asyncio.run_coroutine_threadsafe(coro, loop)
 
