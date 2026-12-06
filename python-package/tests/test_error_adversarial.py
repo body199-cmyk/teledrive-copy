@@ -39,9 +39,35 @@ def test_flood_wait_does_not_consume_the_normal_retry_budget():
     assert should_retry(err, 5) is True
 
 
-def test_slow_mode_and_peer_flood_are_waited_not_hammered():
+def test_slow_mode_is_waited_not_hammered():
     slow = classify(_rpc(telethon_errors.SlowModeWaitError, capture=45))
     assert slow.suggested_action.startswith("wait_")
+
+
+def test_a_peer_flood_is_not_a_timed_wait():
+    """ADV-02 follow-up: PeerFloodError is the account spam limit, not a
+    FloodWait. Sleeping and retrying the same send makes the limit worse and it
+    can last hours, so the row must stop and surface it."""
+    err = classify(_rpc(telethon_errors.PeerFloodError))
+    assert err.code == "TG_PEER_FLOOD"
+    assert err.code != "TG_FLOOD_WAIT"
+    assert err.retryable is False
+    assert err.is_transient is False
+    assert not err.suggested_action.startswith("wait_")
+
+
+def test_a_peer_flood_ends_the_row_instead_of_retrying():
+    """The transfer loop fails the row the moment should_retry says no."""
+    err = classify(_rpc(telethon_errors.PeerFloodError))
+    assert [should_retry(err, n) for n in range(1, 6)] == [False] * 5
+
+
+def test_a_real_flood_wait_is_still_waited_in_full():
+    """The guard on the fix: a genuine FloodWait keeps its full wait."""
+    err = classify(_rpc(telethon_errors.FloodWaitError, capture=900))
+    assert err.code == "TG_FLOOD_WAIT"
+    assert err.suggested_action == "wait_900s"
+    assert should_retry(err, 5) is True
 
 
 @pytest.mark.parametrize(
