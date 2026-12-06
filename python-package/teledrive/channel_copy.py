@@ -1539,10 +1539,19 @@ class ChannelCopyService:
         # lecture is never posted while the supervisor keeps calling back into
         # the same dead end. Reconcile FIRST, so a post that really landed is
         # adopted, then put the rest back in the queue.
+        if self.ctx.queue_manager.running():
+            return {"resumed": False, "reason": "already-running", **restore}
         in_flight = self._in_flight_destinations()
         for chat_id in in_flight:
             self.reconcile_destination(chat_id)
-        recovered = self.ctx.queue_manager.recover_in_flight(DESTINATION_TELEGRAM)
+        recovered = 0
+        for item in db.items_in_states(["Downloading", "Uploading", "Verifying"]):
+            if item.destination_kind != DESTINATION_TELEGRAM:
+                continue
+            if self.ctx.queue_manager.try_transition(
+                item.id, "NeedsRetry", reason="channel recovered after restart"
+            ):
+                recovered += 1
         if recovered:
             db.add_event("", "copy", "in-flight rows recovered on resume", {"rows": recovered})
         with db.cursor() as cursor:
