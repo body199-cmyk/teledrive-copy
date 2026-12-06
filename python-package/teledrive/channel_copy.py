@@ -1497,6 +1497,19 @@ class ChannelCopyService:
         last = self._last_source_message_id()
         return "; ".join(parts) + f"; last source message id {last}"
 
+    def _in_flight_destinations(self) -> list[int]:
+        """Destinations holding rows a kill left mid-file (not a pending state)."""
+        with db.cursor() as cursor:
+            return [
+                _row_int(row["destination_chat_id"])
+                for row in cursor.execute(
+                    "SELECT DISTINCT destination_chat_id FROM media_items "
+                    "WHERE destination_kind = ? AND state IN "
+                    "('Downloading','Uploading','Verifying')",
+                    (DESTINATION_TELEGRAM,),
+                ).fetchall()
+            ]
+
     def _last_source_message_id(self) -> int:
         with db.cursor() as cursor:
             row = cursor.execute(
@@ -1520,6 +1533,18 @@ class ChannelCopyService:
         if self.ctx.queue_manager.status_label() == "paused":
             return {"resumed": False, "reason": "operator-paused"}
         restore = self.restore_state()
+        # A kill mid-file leaves rows in Downloading/Uploading/Verifying. Those
+        # are not pending states, so without this the row is invisible below:
+        # the count reads zero, auto_resume answers "nothing-pending", and the
+        # lecture is never posted while the supervisor keeps calling back into
+        # the same dead end. Reconcile FIRST, so a post that really landed is
+        # adopted, then put the rest back in the queue.
+        in_flight = self._in_flight_destinations()
+        for chat_id in in_flight:
+            self.reconcile_destination(chat_id)
+        recovered = self.ctx.queue_manager.recover_in_flight(DESTINATION_TELEGRAM)
+        if recovered:
+            db.add_event("", "copy", "in-flight rows recovered on resume", {"rows": recovered})
         with db.cursor() as cursor:
             pending = cursor.execute(
                 "SELECT COUNT(*) AS n FROM media_items WHERE destination_kind = ? "
@@ -1539,8 +1564,10 @@ class ChannelCopyService:
                     (DESTINATION_TELEGRAM,),
                 ).fetchall()
             ]
+        reconciled = set(in_flight)
         for chat_id in destinations:
-            self.reconcile_destination(chat_id)
+            if chat_id not in reconciled:
+                self.reconcile_destination(chat_id)
             self.reset_gate(chat_id)
         # Resume through the CHANNEL start, never through start_selected(): that
         # is the Drive start, it asks drive_folders for a destination folder and
@@ -1570,9 +1597,13 @@ class ChannelCopyService:
             return {"state": "telegram-not-connected", "stalled": False, "pending": 0}
         with db.cursor() as cursor:
             row = cursor.execute(
+                # Every unfinished state counts, not a hand-written list: a row a
+                # kill left in Verifying used to be invisible here, so a watchdog
+                # with that row as the only work read zero and reported idle.
+                # Stopped stays out: a stop the operator asked for is final.
                 "SELECT COUNT(*) AS pending, MAX(updated_at) AS last_at FROM media_items "
-                "WHERE destination_kind = ? AND state IN "
-                "('Pending','NeedsRetry','Downloading','Uploading','Downloaded','Paused')",
+                "WHERE destination_kind = ? AND state NOT IN "
+                "('Uploaded','Skipped','Stopped','Deleted')",
                 (DESTINATION_TELEGRAM,),
             ).fetchone()
         pending = _row_int(row["pending"] if row is not None else 0)
@@ -1586,7 +1617,10 @@ class ChannelCopyService:
                 silent = max(0.0, (datetime.now(timezone.utc) - _parse_iso(last_at)).total_seconds())
             except (TypeError, ValueError):
                 silent = 0.0
-        running = bool(self.ctx.queue_manager.running)
+        # running is a METHOD on QueueManager: it asks whether a run future is
+        # still alive. Testing the bound method itself is always true, which made
+        # a killed run look busy forever and left the restart branch below dead.
+        running = bool(self.ctx.queue_manager.running())
         result = {
             "state": "running",
             "stalled": False,
@@ -1616,4 +1650,3 @@ class ChannelCopyService:
             return result
         self._stall_streak = 0
         return result
-
