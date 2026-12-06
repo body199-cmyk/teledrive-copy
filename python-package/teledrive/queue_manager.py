@@ -109,6 +109,28 @@ class QueueManager:
         """
         return db.claim_item(item_id, self.CLAIMABLE_STATES, "Downloading")
 
+    def recover_in_flight(self, destination_kind: Optional[str] = None) -> int:
+        """Re-queue rows a stop or a kill left Downloading/Uploading/Verifying.
+
+        Only safe while no run is active, because then no worker owns them. A
+        file already on Drive was settled earlier by the Drive reconcile step;
+        what is left here has no finished upload, so it goes back to NeedsRetry
+        and is claimed again. Nothing on Drive or Telegram is touched.
+
+        ``destination_kind`` narrows the sweep to one destination. The channel
+        resume passes its own kind so it never re-queues Drive work that the
+        operator has not started.
+        """
+        revived = 0
+        for item in db.items_in_states(["Downloading", "Uploading", "Verifying"]):
+            if destination_kind and str(getattr(item, "destination_kind", "")) != str(destination_kind):
+                continue
+            if self.try_transition(item.id, "NeedsRetry", reason="recovered at start"):
+                revived += 1
+        if revived:
+            db.add_event("", "recovery", "in-flight rows re-queued", {"rows": revived})
+        return revived
+
     def active(self) -> list[MediaItem]:
         return db.items_in_states(["Downloading", "Uploading"])
 
@@ -246,6 +268,7 @@ class QueueManager:
         if self.running():
             return {"status": "running", "started": 0}
 
+        self.recover_in_flight()
         items = self.selected_pending(item_ids)
         if not items:
             self._status = "idle"
@@ -510,4 +533,3 @@ class QueueManager:
             "active": [i.id for i in self.active()],
             "pending": len(self.pending()),
         }
-
