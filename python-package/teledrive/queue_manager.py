@@ -240,6 +240,28 @@ class QueueManager:
             and (wanted is None or int(i.destination_chat_id or 0) == wanted)
         ]
         if not items:
+            # A kill mid-file leaves rows in Downloading/Uploading/Verifying.
+            # Those are not pending states, so the list above reads empty and
+            # Start refuses with "no pending copy rows" while the work is
+            # really there. Recover through the channel service: it reconciles
+            # the destination first, so a file that actually landed is adopted
+            # instead of posted twice, and only then re-queues the rest.
+            frozen = [
+                i
+                for i in db.items_in_states(["Downloading", "Uploading", "Verifying"])
+                if str(getattr(i, "destination_kind", "")) == DESTINATION_TELEGRAM
+                and (wanted is None or int(i.destination_chat_id or 0) == wanted)
+            ]
+            channel = getattr(ctx, "channel_copy", None)
+            if frozen and channel is not None:
+                resumed = channel.auto_resume()
+                if resumed.get("resumed"):
+                    return {
+                        "status": "running",
+                        "started": int((resumed.get("start") or {}).get("started") or 0),
+                        "recovered": len(frozen),
+                        "destination": wanted or 0,
+                    }
             self._status = "idle"
             raise NothingSelectedError("no pending copy rows to post")
         manager = ctx.ensure_transfer_manager(None)
