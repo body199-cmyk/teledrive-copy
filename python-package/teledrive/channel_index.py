@@ -148,24 +148,36 @@ async def publish_index(
         return {"pinned_ids": [], "bottom_ids": [], "undeleted_ids": [], "pin_failed": False}
 
     pinned_ids: list[int] = []
-    first = await telegram.send_channel_text(chat, parts[0])
-    first_id = int(getattr(first, "id", 0) or 0)
-    pinned_ids.append(first_id)
-    pin_failed = False
-    if pin and first_id:
-        try:
-            await telegram.pin_channel_message(chat, first_id)
-        except Exception as exc:  # a pin failure must not lose the index itself
-            _log.warning("index pin failed: %s", type(exc).__name__)
-            pin_failed = True
-    for part in parts[1:]:
-        sent = await telegram.send_channel_text(chat, part, reply_to=first_id or None)
-        pinned_ids.append(int(getattr(sent, "id", 0) or 0))
-
     bottom_ids: list[int] = []
-    for part in parts:
-        sent = await telegram.send_channel_text(chat, part)
-        bottom_ids.append(int(getattr(sent, "id", 0) or 0))
+    pin_failed = False
+    try:
+        first = await telegram.send_channel_text(chat, parts[0])
+        first_id = int(getattr(first, "id", 0) or 0)
+        pinned_ids.append(first_id)
+        if pin and first_id:
+            try:
+                await telegram.pin_channel_message(chat, first_id)
+            except Exception as exc:  # a pin failure must not lose the index itself
+                _log.warning("index pin failed: %s", type(exc).__name__)
+                pin_failed = True
+        for part in parts[1:]:
+            sent = await telegram.send_channel_text(chat, part, reply_to=first_id or None)
+            pinned_ids.append(int(getattr(sent, "id", 0) or 0))
+
+        for part in parts:
+            sent = await telegram.send_channel_text(chat, part)
+            bottom_ids.append(int(getattr(sent, "id", 0) or 0))
+    except Exception:
+        # A send failed halfway. The parts already sent were never recorded, so
+        # they would sit in the channel as duplicate indexes forever. Remove
+        # them, and leave the OLD index alone until a complete one exists.
+        partial = sorted({i for i in pinned_ids + bottom_ids if i})
+        if partial:
+            try:
+                await telegram.delete_channel_messages(chat, partial)
+            except Exception as exc:  # noqa: BLE001 - never mask the real failure
+                _log.warning("half-sent index cleanup failed: %s", type(exc).__name__)
+        raise
 
     fresh = set(pinned_ids) | set(bottom_ids)
     # Every older index part goes, the top copies as well as the bottom ones,
