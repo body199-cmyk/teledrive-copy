@@ -145,17 +145,19 @@ async def publish_index(
     is deleted and re-sent on the next refresh).
     """
     if not parts:
-        return {"pinned_ids": [], "bottom_ids": [], "undeleted_ids": []}
+        return {"pinned_ids": [], "bottom_ids": [], "undeleted_ids": [], "pin_failed": False}
 
     pinned_ids: list[int] = []
     first = await telegram.send_channel_text(chat, parts[0])
     first_id = int(getattr(first, "id", 0) or 0)
     pinned_ids.append(first_id)
+    pin_failed = False
     if pin and first_id:
         try:
             await telegram.pin_channel_message(chat, first_id)
         except Exception as exc:  # a pin failure must not lose the index itself
             _log.warning("index pin failed: %s", type(exc).__name__)
+            pin_failed = True
     for part in parts[1:]:
         sent = await telegram.send_channel_text(chat, part, reply_to=first_id or None)
         pinned_ids.append(int(getattr(sent, "id", 0) or 0))
@@ -173,6 +175,13 @@ async def publish_index(
         - fresh
     )
     undeleted: list[int] = []
+    if pin_failed:
+        # The new top copy is not pinned. The previously pinned copy is then the
+        # only pinned index the channel has, so it must not be deleted. It stays
+        # on record (like an undeleted id) and is replaced once a pin succeeds.
+        kept = [i for i in stale if i in {int(x) for x in previous_pinned_ids if x}]
+        stale = [i for i in stale if i not in kept]
+        undeleted.extend(kept)
     if stale:
         try:
             await telegram.delete_channel_messages(chat, stale)
@@ -181,6 +190,11 @@ async def publish_index(
             # stay on record so the next refresh retries them, otherwise every
             # refresh leaves one more index behind and nobody ever knows.
             _log.warning("stale index cleanup failed: %s", type(exc).__name__)
-            undeleted = list(stale)
+            undeleted.extend(stale)
 
-    return {"pinned_ids": pinned_ids, "bottom_ids": bottom_ids, "undeleted_ids": undeleted}
+    return {
+        "pinned_ids": pinned_ids,
+        "bottom_ids": bottom_ids,
+        "undeleted_ids": undeleted,
+        "pin_failed": pin_failed,
+    }
