@@ -937,7 +937,12 @@ class CheckpointService:
         drive = self._drive()
         snapshot: dict | None = None
         if drive is not None:
-            snapshot = checkpoint_manager.restore_from_drive(drive)
+            from .checkpoint_manager import CheckpointRestoreError
+
+            try:
+                snapshot = checkpoint_manager.restore_from_drive(drive)
+            except CheckpointRestoreError as exc:
+                raise TeleDriveError(str(exc), "msg.recovery_failed") from exc
         elif not allow_local:
             # Caller demanded a Drive-backed restore but there is no client.
             raise DriveNotReadyError("drive is not connected; cannot restore from Drive")

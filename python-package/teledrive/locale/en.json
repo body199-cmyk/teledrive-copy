@@ -230,6 +230,7 @@
   "msg.no_media": "The message has no media.",
   "msg.no_selection": "No selection — every pending queue row will start",
   "msg.recovery_corrupt": "Checkpoint is corrupt — no data was changed",
+  "msg.recovery_failed": "Checkpoint restore failed — nothing was imported. The checkpoint is still on Drive.",
   "msg.recovery_none": "No previous checkpoint found.",
   "msg.recovery_ok": "State restored from Drive successfully.",
   "msg.session_already_authorized": "Telegram is already connected in this runtime.",

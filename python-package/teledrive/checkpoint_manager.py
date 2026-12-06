@@ -109,6 +109,14 @@ def latest_local() -> Optional[Path]:
     return files[-1] if files else None
 
 
+class CheckpointRestoreError(Exception):
+    """A checkpoint exists but could not be restored.
+
+    Raised instead of returning None so a failed restore is never mistaken
+    for "there is no checkpoint": None means absent, this means broken.
+    """
+
+
 class InvalidCheckpointError(Exception):
     """Raised when a checkpoint fails structural validation."""
 
@@ -176,8 +184,10 @@ def restore_from_drive(drive) -> Optional[dict[str, Any]]:
                     break
         return json.loads(data.decode("utf-8"))
     except Exception as e:
-        _log.warning("checkpoint restore failed: %s", e)
-        return None
+        # A checkpoint exists but the restore did not complete. Returning None
+        # here would be indistinguishable from "no checkpoint", which is how a
+        # fresh runtime ended up with an empty queue and zero imported rows.
+        raise CheckpointRestoreError(f"checkpoint restore failed: {e}") from e
 
 
 def apply_snapshot(snap: dict[str, Any]) -> int:
