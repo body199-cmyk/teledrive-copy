@@ -1036,17 +1036,25 @@ class ChannelCopyService:
             previous_pinned_ids=state.get("pinned_ids", []),
             pin=True,
         )
+        undeleted = [int(i) for i in result.get("undeleted_ids", [])]
         save_index_state(
             chat_id,
             result.get("pinned_ids", []),
-            result.get("bottom_ids", []),
+            # Old index messages that could not be deleted ride along in the
+            # bottom list, so the next refresh offers them for deletion again.
+            list(result.get("bottom_ids", [])) + undeleted,
             built_count=len(entries),
         )
         db.add_event(
             "",
             "copy",
             "index rebuilt",
-            {"destination": chat_id, "entries": len(entries), "parts": len(parts)},
+            {
+                "destination": chat_id,
+                "entries": len(entries),
+                "parts": len(parts),
+                "undeleted": len(undeleted),
+            },
         )
         return {
             "destination": chat_id,
@@ -1054,6 +1062,7 @@ class ChannelCopyService:
             "parts": len(parts),
             "pinned_ids": result.get("pinned_ids", []),
             "bottom_ids": result.get("bottom_ids", []),
+            "undeleted_ids": undeleted,
         }
 
     # ---- progress ----------------------------------------------------------
