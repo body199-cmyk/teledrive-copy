@@ -24,5 +24,6 @@ def check(drive, source_key: str, size_bytes: int) -> DuplicateReport:
     if remote_size and size_bytes and remote_size == size_bytes:
         return DuplicateReport(True, existing["id"], "source_key_and_size_match")
     if remote_size == 0 or size_bytes == 0:
-        return DuplicateReport(True, existing["id"], "source_key_match_unknown_size")
+        # An unknown size proves nothing, so it is not treated as a duplicate.
+        return DuplicateReport(False, existing["id"], "source_key_match_unknown_size")
     return DuplicateReport(False, existing["id"], "size_mismatch_conflict")
