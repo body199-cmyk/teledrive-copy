@@ -527,4 +527,3 @@ class QueueManager:
             "active": [i.id for i in self.active()],
             "pending": len(self.pending()),
         }
-

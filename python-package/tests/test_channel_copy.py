@@ -443,7 +443,8 @@ def test_supervise_is_idle_when_no_copy_rows_exist():
 def test_supervise_restarts_a_pending_copy_that_is_not_running():
     db.upsert_item(_row(31, 1, state="Pending"))
     service = _service()
-    service.ctx.queue_manager.running = False
+    # running is a METHOD on QueueManager; a bool here would be called and fail.
+    service.ctx.queue_manager.running = lambda: False
     calls = {"n": 0}
 
     def fake_resume():
@@ -482,7 +483,7 @@ def test_supervise_flags_a_silent_run_and_stops_it_on_the_second_strike():
         )
     stops = {"n": 0}
     service = _service()
-    service.ctx.queue_manager.running = True
+    service.ctx.queue_manager.running = lambda: True
     service.ctx.queue_manager.stop = lambda: stops.__setitem__("n", stops["n"] + 1) or {}
     first = service.supervise_once()
     assert first["stalled"] is True
@@ -496,7 +497,7 @@ def test_supervise_flags_a_silent_run_and_stops_it_on_the_second_strike():
 def test_supervise_does_not_call_a_moving_copy_stalled():
     db.upsert_item(_row(51, 1, state="Uploading"))
     service = _service()
-    service.ctx.queue_manager.running = True
+    service.ctx.queue_manager.running = lambda: True
     out = service.supervise_once()
     assert out["stalled"] is False
     assert out["state"] == "running"
