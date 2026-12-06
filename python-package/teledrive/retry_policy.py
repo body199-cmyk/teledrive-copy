@@ -16,9 +16,16 @@ def next_delay(attempt: int) -> float:
     return d + jitter
 
 
+FLOOD_MAX_ATTEMPTS = 24
+FLOOD_MAX_WAIT_SECONDS = 6 * 3600
+
+
 def should_retry(err: ClassifiedError, attempt: int) -> bool:
     if not err.retryable or not err.is_transient:
         return False
+    if err.code == "TG_FLOOD_WAIT":
+        # A rate limit says "come back later"; it is not a failure of the file.
+        return attempt < FLOOD_MAX_ATTEMPTS
     return attempt < RETRY_MAX_ATTEMPTS
 
 
@@ -29,6 +36,6 @@ async def sleep_for_error(err: ClassifiedError, attempt: int) -> None:
             secs = int(err.suggested_action.split("_", 1)[1].rstrip("s"))
         except ValueError:
             secs = 30
-        await asyncio.sleep(min(secs, RETRY_CAP_SECONDS * 3))
+        await asyncio.sleep(min(secs + 1, FLOOD_MAX_WAIT_SECONDS))
         return
     await asyncio.sleep(next_delay(attempt))

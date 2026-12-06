@@ -412,6 +412,11 @@ class TelegramService:
             )
         return await self.resolve_entity(chat)
 
+    async def is_premium(self) -> bool:
+        assert self.client
+        me = await self.client.get_me()
+        return bool(getattr(me, "premium", False))
+
     async def get_message(self, chat: Any, message_id: int):
         assert self.client
         return await self.client.get_messages(chat, ids=message_id)

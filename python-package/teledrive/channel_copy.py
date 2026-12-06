@@ -499,6 +499,32 @@ class ChannelCopyService:
             messages.append(message)
         return messages
 
+    def _upload_limit(self, client: Any) -> Optional[int]:
+        """Telegram's per-file upload limit for the signed-in account.
+
+        Read from the account's own premium flag, never hardcoded. None when
+        the flag cannot be read: a failed lookup must never block a file.
+        """
+        check = getattr(client, "is_premium", None)
+        if check is None:
+            return None
+        try:
+            premium = bool(self.ctx.aio.run(check()))
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("premium lookup failed: %s", type(exc).__name__)
+            return None
+        return (4 if premium else 2) * 1024 ** 3
+
+    @staticmethod
+    def _mark_too_large(item: MediaItem, limit: Optional[int]) -> None:
+        if limit and int(item.size_bytes or 0) > limit:
+            item.state = "Failed"
+            item.last_error_code = "err.too_large"
+            item.last_error_msg = (
+                f"file is {int(item.size_bytes) / 1024 ** 3:.2f} GB, over the "
+                f"{limit // 1024 ** 3} GB Telegram upload limit for this account"
+            )
+
     # ---- enqueue -----------------------------------------------------------
 
     def enqueue(
@@ -531,6 +557,7 @@ class ChannelCopyService:
             for item in db.items_for_destination(dest_ref.chat_id)
         }
         items: list[MediaItem] = []
+        limit = self._upload_limit(client)
         seq = 0
         skipped = 0
         for message in messages:
@@ -573,6 +600,8 @@ class ChannelCopyService:
                     dest_seq=seq,
                 )
             )
+        for queued in items:
+            self._mark_too_large(queued, limit)
         if items:
             self.ctx.queue_manager.bulk_enqueue(items)
             db.add_event(
@@ -651,6 +680,12 @@ class ChannelCopyService:
                     dest_seq=seq,
                 )
             )
+        try:
+            limit = self._upload_limit(self._telegram())
+        except TelegramNotReadyError:
+            limit = None
+        for queued in items:
+            self._mark_too_large(queued, limit)
         if items:
             self.ctx.queue_manager.bulk_enqueue(items)
             db.add_event(

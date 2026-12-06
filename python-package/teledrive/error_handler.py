@@ -50,6 +50,10 @@ PERMANENT_MARKERS = (
     # A row whose local file vanished is not a transport failure; retrying the
     # download five times only hides the real state.
     "downloaded file missing",
+    # A dead or unreachable peer or a full disk does not heal by retrying the
+    # same call five times; fail the row loudly so the operator sees why.
+    "channelprivateerror", "channelinvaliderror", "userdeactivated",
+    "chatadminrequired", "no space left on device",
 )
 
 REAUTH_MARKERS = (
@@ -61,8 +65,27 @@ REAUTH_MARKERS = (
 def classify(exc: BaseException) -> ClassifiedError:
     text = f"{type(exc).__name__}: {exc}".lower()
 
+    # PeerFloodError is Telegram's account-level spam limit ("you can only send
+    # messages to mutual contacts"). It is not a timed wait: the wait it implies
+    # is hours, and every extra send makes the limit worse. Stop the row so the
+    # operator sees it instead of sleeping and hammering the same account.
+    if "peerflood" in text:
+        return ClassifiedError(
+            code="TG_PEER_FLOOD",
+            category="permanent",
+            user_message_key="err.permanent",
+            is_transient=False,
+            retryable=False,
+            suggested_action="stop_and_check_account_limit",
+            raw=str(exc),
+        )
+
     # Telethon FloodWait — respect the wait seconds if attached.
-    if "floodwait" in text or "flood wait" in text:
+    if (
+        "floodwait" in text
+        or "flood wait" in text
+        or "slowmodewait" in text
+    ):
         seconds = getattr(exc, "seconds", None)
         return ClassifiedError(
             code="TG_FLOOD_WAIT",
