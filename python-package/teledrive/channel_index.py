@@ -145,7 +145,7 @@ async def publish_index(
     is deleted and re-sent on the next refresh).
     """
     if not parts:
-        return {"pinned_ids": [], "bottom_ids": []}
+        return {"pinned_ids": [], "bottom_ids": [], "undeleted_ids": []}
 
     pinned_ids: list[int] = []
     first = await telegram.send_channel_text(chat, parts[0])
@@ -172,10 +172,15 @@ async def publish_index(
         {int(i) for i in list(previous_bottom_ids) + list(previous_pinned_ids) if i}
         - fresh
     )
+    undeleted: list[int] = []
     if stale:
         try:
             await telegram.delete_channel_messages(chat, stale)
         except Exception as exc:
+            # An admin who is not the creator can be refused. The old ids must
+            # stay on record so the next refresh retries them, otherwise every
+            # refresh leaves one more index behind and nobody ever knows.
             _log.warning("stale index cleanup failed: %s", type(exc).__name__)
+            undeleted = list(stale)
 
-    return {"pinned_ids": pinned_ids, "bottom_ids": bottom_ids}
+    return {"pinned_ids": pinned_ids, "bottom_ids": bottom_ids, "undeleted_ids": undeleted}
