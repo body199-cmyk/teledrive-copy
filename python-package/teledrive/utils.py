@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-_INVALID_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+_INVALID_CHARS = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029<>:"/\\|?*]')
 
 
 def now_iso() -> str:
@@ -42,6 +42,17 @@ def _fit_bytes(name: str, limit: int) -> str:
 
 
 def sanitize_filename(name: str, fallback: str = "file", max_len: int = 120) -> str:
+    """Clean a name; the result is stable (cleaning it again changes nothing)."""
+    current = _sanitize_once(name, fallback, max_len)
+    for _ in range(6):
+        following = _sanitize_once(current, fallback, max_len)
+        if following == current:
+            break
+        current = following
+    return current
+
+
+def _sanitize_once(name: str, fallback: str, max_len: int) -> str:
     """Strip control chars/path separators, keep unicode (Arabic ok), cap length preserving ext.
 
     Also drops bidi override characters (they make "exe.4pm" display as

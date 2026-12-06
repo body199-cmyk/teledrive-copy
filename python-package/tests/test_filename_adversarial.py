@@ -47,3 +47,35 @@ def test_long_name_keeps_its_extension_when_cut_by_bytes():
 def test_arabic_and_normal_names_are_unchanged():
     assert sanitize_filename("محاضرة ١.mp4") == "محاضرة ١.mp4"
     assert sanitize_filename("IMMUNOLOGY 2.mp4") == "IMMUNOLOGY 2.mp4"
+
+
+def test_c1_control_characters_are_replaced():
+    """\\x80-\\x9f are control characters too (a pasted Windows-1252 name carries them)."""
+    from teledrive.utils import sanitize_filename
+
+    out = sanitize_filename("lec\x85ture\x9a1.mp4")
+    assert not any(0x7F <= ord(c) <= 0x9F for c in out)
+    assert out.endswith("1.mp4")
+
+
+def test_line_separators_are_replaced_and_cleaning_is_idempotent():
+    from teledrive.utils import sanitize_filename
+
+    for raw in ("a\u2028b.mp4", "x" * 99 + "\u2028" + "y" * 150 + ".mp4", "name\u2029"):
+        once = sanitize_filename(raw)
+        assert "\u2028" not in once and "\u2029" not in once
+        assert sanitize_filename(once) == once
+
+
+def test_cleaning_is_idempotent_on_random_hostile_names():
+    import random
+
+    from teledrive.utils import sanitize_filename
+
+    rng = random.Random(11)
+    pool = [chr(c) for c in list(range(0, 0x250)) + list(range(0x600, 0x6FF)) + list(range(0x2000, 0x2070))] + list('./\\:*?"<>| ')
+    for _ in range(3000):
+        raw = "".join(rng.choice(pool) for _ in range(rng.randint(0, 300)))
+        once = sanitize_filename(raw)
+        assert once and len(once.encode()) <= 200
+        assert sanitize_filename(once) == once, repr(raw[:40])
