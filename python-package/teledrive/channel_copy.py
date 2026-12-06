@@ -34,7 +34,6 @@ from typing import Any, Iterable, Optional
 from . import database as db
 from .channel_index import IndexEntry, build_index_parts, publish_index
 from .config import (
-    COPY_DEDUPE_SCAN,
     COPY_KEEP_ORDER,
     COPY_INDEX_REFRESH_EVERY,
     COPY_INDEX_REFRESH_SECONDS,
@@ -180,27 +179,6 @@ class StagingBudget:
                 await asyncio.wait_for(self._room.wait(), timeout=0.25)
             except asyncio.TimeoutError:
                 continue
-
-
-def message_matches(message: Any, name: str, size: int) -> bool:
-    """True when this destination message IS the file we were about to post."""
-    document = getattr(message, "document", None)
-    if document is None:
-        return False
-    remote_size = _row_int(getattr(document, "size", 0))
-    if size and remote_size and remote_size != size:
-        return False
-    remote_name = ""
-    for attribute in getattr(document, "attributes", []) or []:
-        if type(attribute).__name__ == "DocumentAttributeFilename":
-            remote_name = str(getattr(attribute, "file_name", "") or "")
-            break
-    caption = str(getattr(message, "message", "") or "")
-    if name and remote_name and remote_name != name:
-        return False
-    if name and caption and caption != name:
-        return False
-    return bool(remote_size or remote_name or caption)
 
 
 def free_disk_bytes(path: Any) -> int | None:
@@ -888,34 +866,30 @@ class ChannelCopyService:
         chat_id = int(item.destination_chat_id or 0)
         if not chat_id:
             return 0
-        label = name or item.original_name or (path.name if path else "")
-        size = int(item.size_bytes or 0)
-        if not size and path is not None and path.exists():
-            size = path.stat().st_size
-        if int(item.destination_message_id or 0):
-            try:
-                message = await client.get_message(chat_id, int(item.destination_message_id))
-            except Exception as exc:  # a lost id is what the scan below is for
-                _log.warning("destination id check failed: %s", type(exc).__name__)
-                message = None
-            if message is not None and message_matches(message, label, size):
-                return int(getattr(message, "id", 0) or 0)
-        claimed = {
-            int(row.destination_message_id)
-            for row in db.items_for_destination(chat_id)
-            if int(row.destination_message_id or 0) and row.id != item.id
-        }
+        # The stored destination id of this source message is the key. It is
+        # looked up by id, so it works however old the post is.
+        stored_id = int(item.destination_message_id or 0)
+        if not stored_id:
+            stored_id = next(
+                (
+                    int(row.destination_message_id or 0)
+                    for row in db.items_for_destination(chat_id, DESTINATION_TELEGRAM)
+                    if row.source_key and row.source_key == item.source_key
+                    and int(row.destination_message_id or 0)
+                ),
+                0,
+            )
+        if not stored_id:
+            return 0
         try:
-            async for message in client.iter_channel_documents(
-                chat_id, limit=COPY_DEDUPE_SCAN, newest=True
-            ):
-                mid = int(getattr(message, "id", 0) or 0)
-                if not mid or mid in claimed:
-                    continue
-                if message_matches(message, label, size):
-                    return mid
+            message = await client.get_message(chat_id, stored_id)
         except Exception as exc:
-            _log.warning("destination dedupe scan failed: %s", type(exc).__name__)
+            # Only "message not found" (None below) means the copy is gone and
+            # may be posted again. A failed lookup must not repost the file.
+            _log.warning("destination id check failed: %s", type(exc).__name__)
+            raise
+        if message is not None and getattr(message, "document", None) is not None:
+            return int(getattr(message, "id", 0) or 0)
         return 0
 
     def _verify_posted(
@@ -1370,15 +1344,14 @@ class ChannelCopyService:
         claimed = {_row_int(row["destination_message_id"]) for row in rows}
         claimed.discard(0)
         adopted = 0
-        cursor_index = 0
         for row in rows:
             if str(row["state"]) in ("Uploaded", "Skipped"):
                 continue
             name = str(row["original_name"] or "")
             size = _row_int(row["size_bytes"])
-            while cursor_index < len(posted):
-                message_id, posted_name, posted_size = posted[cursor_index]
-                cursor_index += 1
+            # Each unfinished row looks at every unclaimed document on its own,
+            # so one row that never reached the channel cannot hide the rest.
+            for message_id, posted_name, posted_size in posted:
                 if message_id in claimed:
                     continue
                 if posted_name == name and (not size or posted_size == size):
