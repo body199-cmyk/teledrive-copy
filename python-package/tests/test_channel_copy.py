@@ -307,6 +307,120 @@ def test_reconcile_never_claims_one_message_twice():
     assert sorted(claimed) == [0, 700]
 
 
+def test_reconcile_keeps_matching_after_an_unposted_earlier_row():
+    """F-01: one unposted earlier row must not stop later rows being adopted."""
+    db.upsert_item(_row(1, 1, state="Uploaded", dest_message_id=501))
+    db.upsert_item(_row(2, 2, state="Pending", name="lecture 2.mp4"))  # never reached the channel
+    db.upsert_item(_row(3, 3, state="Pending"))
+    messages = [
+        _Message(501, 100, "lecture 1.mp4"),
+        _Message(502, 100, "lecture 3.mp4"),  # landed before the kill, row never updated
+    ]
+    service = _service(messages)
+    result = service.reconcile_destination(5615924620)
+    assert result["adopted"] == 1
+    assert db.get_item("item-5615924620-3").destination_message_id == 502
+    assert db.get_item("item-5615924620-2").destination_message_id == 0
+
+
+def test_duplicate_check_finds_a_post_older_than_the_scan_window(tmp_path, monkeypatch):
+    """F-02: the stored source message id finds the copy even beyond the newest 50."""
+    old = _PostedMessage(9, 24, "IMMUNOLOGY 2.mp4")
+    newer = [_PostedMessage(10 + i, 24, f"other {i}.mp4") for i in range(60)]
+    client = _WindowClient([old, *newer])
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    # The row for source message 2 already recorded its destination id ...
+    db.upsert_item(_row(2, 2, state="Uploaded", name="IMMUNOLOGY 2.mp4", dest_message_id=9))
+    # ... but this in-memory copy was loaded before that write.
+    item, path = _lecture(tmp_path, 2, 24, "IMMUNOLOGY 2.mp4")
+
+    result = asyncio.run(service.upload_item(item, path))
+
+    assert client.posts == []
+    assert result["kind"] == "existing"
+    assert result["message_id"] == 9
+
+
+def test_a_different_file_with_the_same_name_and_size_is_not_skipped(tmp_path, monkeypatch):
+    """F-02: name and size alone never prove that a channel message is our file."""
+    already = _PostedMessage(9, 24, "IMMUNOLOGY 2.mp4")  # a different source file, no row claims it
+    client = _WindowClient([already])
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    item, path = _lecture(tmp_path, 7, 24, "IMMUNOLOGY 2.mp4")
+
+    result = asyncio.run(service.upload_item(item, path))
+
+    assert client.posts == [("video", 5615924620, "IMMUNOLOGY 2.mp4")]
+    assert result["kind"] == "video"
+
+
+def test_a_failed_lookup_of_the_stored_message_never_reposts(tmp_path, monkeypatch):
+    """F-02 review: a lookup that raises must stop the upload, never post a second copy."""
+    client = _LostLookupClient([_PostedMessage(9, 24, "OLD.mp4")])
+    service = _pipeline_service(client)
+    monkeypatch.setattr(channel_copy, "probe_media", lambda path: _video_probe())
+    item, path = _lecture(tmp_path, 6, 24, "OLD.mp4")
+    item.destination_message_id = 9
+    with pytest.raises(Exception):
+        asyncio.run(service.upload_item(item, path))
+    assert client.posts == []
+
+
+def test_read_back_refuses_a_destination_message_with_no_size_name_or_id(tmp_path):
+    """F-06: a read-back that lacks size, name or message id must not pass."""
+    service = _pipeline_service(_PipelineClient(size=24))
+    item, path = _lecture(tmp_path, 3, 24, "lecture.mp4")
+    probe = _video_probe()
+
+    ok = service._verify_posted(item, path, _PostedMessage(9, 24, "lecture.mp4"), "video", "x", probe)
+    assert ok["message_id"] == 9
+    for bad in (
+        _PostedMessage(9, 0, "lecture.mp4"),
+        _PostedMessage(9, 24, ""),
+        _PostedMessage(0, 24, "lecture.mp4"),
+    ):
+        with pytest.raises(Exception):
+            service._verify_posted(item, path, bad, "video", "x", probe)
+
+
+class _IndexTelegram:
+    def __init__(self) -> None:
+        self.next_id = 100
+        self.deleted: list[int] = []
+
+    async def send_channel_text(self, chat, text, reply_to=None):
+        self.next_id += 1
+        return SimpleNamespace(id=self.next_id)
+
+    async def pin_channel_message(self, chat, message_id):
+        return None
+
+    async def delete_channel_messages(self, chat, ids):
+        self.deleted.extend(int(i) for i in ids)
+
+
+def test_a_refresh_removes_every_older_index_part():
+    """F-07: a refresh deletes the older pinned parts too, not only the old bottom copies."""
+    from teledrive.channel_index import publish_index
+
+    telegram = _IndexTelegram()
+    first = asyncio.run(publish_index(telegram, 5, ["part one", "part two"]))
+    second = asyncio.run(
+        publish_index(
+            telegram,
+            5,
+            ["part one", "part two"],
+            previous_bottom_ids=first["bottom_ids"],
+            previous_pinned_ids=first["pinned_ids"],
+        )
+    )
+
+    assert sorted(telegram.deleted) == sorted(first["pinned_ids"] + first["bottom_ids"])
+    assert not set(telegram.deleted) & set(second["pinned_ids"] + second["bottom_ids"])
+
+
 def test_status_line_reports_progress_and_last_source_message():
     db.upsert_item(_row(1, 1, state="Uploaded", dest_message_id=501))
     db.upsert_item(_row(2, 2, state="Pending"))
@@ -329,7 +443,8 @@ def test_supervise_is_idle_when_no_copy_rows_exist():
 def test_supervise_restarts_a_pending_copy_that_is_not_running():
     db.upsert_item(_row(31, 1, state="Pending"))
     service = _service()
-    service.ctx.queue_manager.running = False
+    # running is a METHOD on QueueManager; a bool here would be called and fail.
+    service.ctx.queue_manager.running = lambda: False
     calls = {"n": 0}
 
     def fake_resume():
@@ -340,6 +455,20 @@ def test_supervise_restarts_a_pending_copy_that_is_not_running():
     out = service.supervise_once()
     assert out["state"] == "restarted"
     assert calls["n"] == 1
+
+
+def test_auto_resume_while_paused_starts_nothing_and_says_why():
+    """F-05: re-running the launch cells must not resume a copy the operator paused."""
+    db.upsert_item(_row(41, 1, state="Pending"))
+    service = _service()
+    queue = service.ctx.queue_manager
+    started = []
+    queue.start_selected = lambda item_ids=None: started.append(item_ids) or {"status": "running", "started": 1}
+    queue.status_label = lambda: "paused"
+    out = service.auto_resume()
+    assert started == []
+    assert out["resumed"] is False
+    assert out["reason"] == "operator-paused"
 
 
 def test_supervise_flags_a_silent_run_and_stops_it_on_the_second_strike():
@@ -354,7 +483,7 @@ def test_supervise_flags_a_silent_run_and_stops_it_on_the_second_strike():
         )
     stops = {"n": 0}
     service = _service()
-    service.ctx.queue_manager.running = True
+    service.ctx.queue_manager.running = lambda: True
     service.ctx.queue_manager.stop = lambda: stops.__setitem__("n", stops["n"] + 1) or {}
     first = service.supervise_once()
     assert first["stalled"] is True
@@ -368,7 +497,7 @@ def test_supervise_flags_a_silent_run_and_stops_it_on_the_second_strike():
 def test_supervise_does_not_call_a_moving_copy_stalled():
     db.upsert_item(_row(51, 1, state="Uploading"))
     service = _service()
-    service.ctx.queue_manager.running = True
+    service.ctx.queue_manager.running = lambda: True
     out = service.supervise_once()
     assert out["stalled"] is False
     assert out["state"] == "running"
@@ -680,6 +809,30 @@ class _DedupeClient(_PipelineClient):
             yield message
 
 
+class _WindowClient(_PipelineClient):
+    """A destination whose scan only sees the newest ``limit`` messages, as Telegram does."""
+
+    def __init__(self, posted, size: int = 24) -> None:
+        super().__init__(size)
+        self._posted = list(posted)
+
+    async def get_message(self, chat, message_id):
+        for message in self._posted:
+            if int(message.id) == int(message_id):
+                return message
+        return None
+
+    async def iter_channel_documents(self, chat, limit=None, newest=False):
+        window = list(reversed(self._posted)) if newest else list(self._posted)
+        for message in window[: int(limit or len(window))]:
+            yield message
+
+
+class _LostLookupClient(_WindowClient):
+    async def get_message(self, chat, message_id):
+        raise ConnectionError("network dropped")
+
+
 def test_a_row_already_in_the_channel_is_not_posted_again(tmp_path, monkeypatch):
     """Layer two: the destination itself is checked before a post."""
     already = _PostedMessage(9, 24, "IMMUNOLOGY 2.mp4")
@@ -759,6 +912,9 @@ def test_a_bookkeeping_error_never_fails_a_posted_lecture(tmp_path, monkeypatch)
         def record_success(self, item, result):
             return None
 
+        async def record_success_async(self, item, result):
+            return None
+
         def gate_for(self, chat):
             return Gate()
 
@@ -814,6 +970,9 @@ def test_a_row_left_in_pending_still_ends_uploaded_after_a_post(tmp_path, monkey
             return {"message_id": 99, "kind": "video"}
 
         def record_success(self, item, result):
+            return None
+
+        async def record_success_async(self, item, result):
             return None
 
         def gate_for(self, chat):
@@ -905,7 +1064,7 @@ def test_next_row_stages_even_when_the_staging_budget_is_full(monkeypatch):
     waited = []
 
     class Budget:
-        async def wait_for_room(self, size):
+        async def wait_for_room(self, size, interrupted=None):
             waited.append(size)
 
     class Svc:
@@ -914,7 +1073,7 @@ def test_next_row_stages_even_when_the_staging_budget_is_full(monkeypatch):
         def gate_for(self, _chat):
             return channel_copy.OrderGate(next_seq=161)
 
-        async def stage_upload(self, item, actual, progress_cb=None):
+        async def stage_upload(self, item, actual, progress_cb=None, interrupted=None):
             return {"ok": True}
 
     manager = TransferManager(object(), None, "folder", queue=QueueManager())
@@ -995,3 +1154,36 @@ def test_part_workers_default_is_off():
     from teledrive.config import COPY_PART_WORKERS
 
     assert COPY_PART_WORKERS == 1
+
+
+# ---- audit low F-15 (written before the fix) -----------------------------------
+
+
+def test_a_stop_during_the_wait_for_staging_room_aborts_the_row():
+    """F-15: a Stop pressed while the row waits for staging room must end the wait."""
+    from teledrive.errors import TransferStopped  # noqa: PLC0415
+    from teledrive.queue_manager import QueueManager  # noqa: PLC0415
+    from teledrive.transfer_manager import TransferManager  # noqa: PLC0415
+
+    budget = StagingBudget(max_bytes=100, min_free_bytes=0)
+    budget.reserve("busy", 90)
+
+    class Svc:
+        staging_budget = budget
+
+        def gate_for(self, _chat):
+            return channel_copy.OrderGate(next_seq=161)
+
+        async def stage_upload(self, item, actual, progress_cb=None, interrupted=None):
+            raise AssertionError("a stopped row must not stage")
+
+    manager = TransferManager(object(), None, "folder", queue=QueueManager())
+    manager._stop.set()
+    item = SimpleNamespace(id="stop-me", dest_seq=165, destination_chat_id=1, size_bytes=50)
+    with pytest.raises(TransferStopped):
+        asyncio.run(
+            asyncio.wait_for(
+                manager._stage_channel_item(item, Svc(), Path("/nonexistent/stop-me")),
+                timeout=2,
+            )
+        )

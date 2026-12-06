@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-_INVALID_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+_INVALID_CHARS = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029<>:"/\\|?*]')
 
 
 def now_iso() -> str:
@@ -22,21 +22,62 @@ def new_id() -> str:
     return str(uuid.uuid4())
 
 
+_BIDI_CONTROLS = re.compile("[\u202a-\u202e\u2066-\u2069]")
+# Linux allows 255 bytes per name; leave room for the ".part" suffix and a retry tag.
+MAX_NAME_BYTES = 200
+
+
+def _fit_bytes(name: str, limit: int) -> str:
+    """Cut a name to ``limit`` UTF-8 bytes on a character boundary, keeping a short extension."""
+    if len(name.encode("utf-8")) <= limit:
+        return name
+    root, dot, ext = name.rpartition(".")
+    suffix = ""
+    if dot and root and 0 < len(ext.encode("utf-8")) <= 10:
+        suffix = "." + ext
+        name = root
+    budget = max(1, limit - len(suffix.encode("utf-8")))
+    cut = name.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    return (cut or "file") + suffix
+
+
 def sanitize_filename(name: str, fallback: str = "file", max_len: int = 120) -> str:
-    """Strip control chars/path separators, keep unicode (Arabic ok), cap length preserving ext."""
+    """Clean a name; the result is stable (cleaning it again changes nothing)."""
+    current = _sanitize_once(name, fallback, max_len)
+    for _ in range(6):
+        following = _sanitize_once(current, fallback, max_len)
+        if following == current:
+            break
+        current = following
+    return current
+
+
+def _sanitize_once(name: str, fallback: str, max_len: int) -> str:
+    """Strip control chars/path separators, keep unicode (Arabic ok), cap length preserving ext.
+
+    Also drops bidi override characters (they make "exe.4pm" display as
+    "mp4.exe") and caps the name in UTF-8 bytes, not only characters, so a name
+    of 3 or 4 byte characters cannot exceed the filesystem's 255 byte limit.
+    """
     if not name or not name.strip():
         name = fallback
     name = _INVALID_CHARS.sub("_", name)
+    name = _strip_bidi(name)
     name = name.strip().strip(".")
     if not name:
         name = fallback
-    if len(name) <= max_len:
-        return name
-    root, dot, ext = name.rpartition(".")
-    if dot and 0 < len(ext) <= 10:
-        keep = max_len - len(ext) - 1
-        return f"{root[:keep]}.{ext}"
-    return name[:max_len]
+    if len(name) > max_len:
+        root, dot, ext = name.rpartition(".")
+        if dot and 0 < len(ext) <= 10:
+            keep = max_len - len(ext) - 1
+            name = f"{root[:keep]}.{ext}"
+        else:
+            name = name[:max_len]
+    return _fit_bytes(name, MAX_NAME_BYTES)
+
+
+def _strip_bidi(name: str) -> str:
+    return _BIDI_CONTROLS.sub("", name)
 
 
 def slugify(text: str, max_len: int = 40) -> str:

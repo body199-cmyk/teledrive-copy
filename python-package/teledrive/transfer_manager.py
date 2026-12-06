@@ -1091,9 +1091,13 @@ class TransferManager:
         # The row that posts next never waits for room: later staged files hold
         # the budget and cannot release it until this one posts.
         gate = service.gate_for(int(item.destination_chat_id or 0))
+        # A Stop or Pause pressed during this wait ends it at the next pass.
+        interrupted = lambda: self._raise_if_interrupted(item.id)  # noqa: E731
         if int(item.dest_seq or 1) > gate.next_seq:
-            await service.staging_budget.wait_for_room(size)
-        return await service.stage_upload(item, actual, progress_cb=up_cb)
+            await service.staging_budget.wait_for_room(size, interrupted)
+        return await service.stage_upload(
+            item, actual, progress_cb=up_cb, interrupted=interrupted
+        )
 
     async def _run_channel_upload(
         self, item: MediaItem, staged: dict[str, Any], actual: Path
@@ -1115,7 +1119,7 @@ class TransferManager:
         # refuses (a stale write left it Pending) is forced to Uploaded instead
         # of turning a posted lecture into a failure the next run posts again.
         self._queue.try_transition(item.id, "Verifying")
-        service.record_success(item, result)
+        await service.record_success_async(item, result)
         self._queue.force_state(
             item.id,
             "Uploaded",

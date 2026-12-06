@@ -59,9 +59,9 @@ def message_link(chat_id: int, message_id: int, username: str | None = None) -> 
     handle = str(username or "").strip().lstrip("@")
     if handle:
         return f"https://t.me/{handle}/{int(message_id)}"
-    internal = str(int(chat_id)).lstrip("-")
-    if internal.startswith("100") and len(internal) > 3:
-        internal = internal[3:]
+    text = str(int(chat_id))
+    # Only a -100 supergroup or channel id carries the 100 marker to strip.
+    internal = text[4:] if text.startswith("-100") and len(text) > 4 else text.lstrip("-")
     return f"https://t.me/c/{internal}/{int(message_id)}"
 
 
@@ -135,6 +135,7 @@ async def publish_index(
     parts: Sequence[str],
     *,
     previous_bottom_ids: Sequence[int] = (),
+    previous_pinned_ids: Sequence[int] = (),
     pin: bool = True,
 ) -> dict[str, Any]:
     """Send the index to the destination, pinned at the top and copied at the bottom.
@@ -164,7 +165,13 @@ async def publish_index(
         sent = await telegram.send_channel_text(chat, part)
         bottom_ids.append(int(getattr(sent, "id", 0) or 0))
 
-    stale = [int(i) for i in previous_bottom_ids if i]
+    fresh = set(pinned_ids) | set(bottom_ids)
+    # Every older index part goes, the top copies as well as the bottom ones,
+    # so refreshes never pile up old indexes in the channel.
+    stale = sorted(
+        {int(i) for i in list(previous_bottom_ids) + list(previous_pinned_ids) if i}
+        - fresh
+    )
     if stale:
         try:
             await telegram.delete_channel_messages(chat, stale)
