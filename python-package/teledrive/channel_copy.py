@@ -44,7 +44,7 @@ from .config import (
     COPY_UPLOAD_WORKERS,
     DRIVE_APPDATA_FOLDER,
 )
-from .errors import TelegramNotReadyError, TeleDriveError
+from .errors import NothingSelectedError, TelegramNotReadyError, TeleDriveError
 from .logging_config import get_logger
 from .media_probe import probe_media
 from .models import MediaItem
@@ -1542,7 +1542,18 @@ class ChannelCopyService:
         for chat_id in destinations:
             self.reconcile_destination(chat_id)
             self.reset_gate(chat_id)
-        started = self.ctx.queue_manager.start_selected()
+        # Resume through the CHANNEL start, never through start_selected(): that
+        # is the Drive start, it asks drive_folders for a destination folder and
+        # refuses with "no destination folder selected" when there is none,
+        # which is why a restart could not resume a channel copy at all. A copy
+        # into a channel never sends a byte to Drive and needs no folder.
+        started: dict[str, Any] = {"status": "idle", "started": 0}
+        for chat_id in destinations:
+            try:
+                started = self.ctx.queue_manager.start_channel_copy(chat_id)
+            except NothingSelectedError:
+                continue
+            break
         _log.info("copy auto-resume: %s", self.status_line())
         return {"resumed": True, "pending": pending_count, "start": started, **restore}
 
