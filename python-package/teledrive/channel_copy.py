@@ -922,12 +922,21 @@ class ChannelCopyService:
                 break
         local_size = path.stat().st_size
         name = item.original_name or path.name
-        if remote_size and local_size and remote_size != local_size:
+        if not _row_int(getattr(message, "id", 0)):
+            raise TeleDriveError(
+                "destination returned no message id", "err.verify_failed"
+            )
+        if not remote_size or not remote_name:
+            raise TeleDriveError(
+                "destination message has no size or name to verify",
+                "err.verify_failed",
+            )
+        if local_size and remote_size != local_size:
             raise TeleDriveError(
                 f"destination size mismatch: sent {local_size} got {remote_size}",
                 "err.verify_failed",
             )
-        if remote_name and name and remote_name != name:
+        if name and remote_name != name:
             raise TeleDriveError(
                 f"destination name mismatch: sent {name} got {remote_name}",
                 "err.verify_failed",
