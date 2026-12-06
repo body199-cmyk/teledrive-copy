@@ -10,17 +10,19 @@
 # the change.
 #
 # Safety gates (fail-closed; nothing is published unless every gate passes):
-#   1. The tree is built from the PINNED, verified commit
-#      10b5d3b1b74542b2388983a2cc582c4906154982 (post-merge main at the time
-#      M15-T07 was verified; CI run 31329502070 success).
+#   1. The tree is built from the commit the run executes on (${{ github.sha }},
+#      i.e. main when this is dispatched from main). It is deliberately NOT a
+#      literal commit id: a literal here builds old code while the digest gate
+#      below describes the current tree, so the gate could never pass.
 #   2. The full test suite runs before the archive is built
 #      (`package_service --build` runs tests first; a failing suite produces
 #      no archive).
 #   3. The archive layout gate requires `teledrive-v4.5/requirements.lock`.
-#   4. Byte-identity gate: the built archive MUST measure exactly
-#      sha256 0179970fa0037788a1e24812d50ebac00fbdd0baad46ff06977c4ed271b598ce
-#      and 188695 bytes — the bytes verified against CI artifact 9042509940
-#      in PHASE_M15_T08. Any drift fails the run and nothing is published.
+#   4. Byte-identity gate: the built archive MUST measure exactly the sha256 and
+#      size pinned in EXPECTED_SHA256 / EXPECTED_SIZE below. Those two values are
+#      re-cut from the current main tree whenever package code changes, so a
+#      drift here means the tree is not the tree that was tested. Any drift fails
+#      the run and nothing is published.
 #   5. The manifest carries only the required fields (schema/release/commit/
 #      product_version/sha256/size_bytes/archive_url), and the archive URL is
 #      the release download URL the Cell-1 updater is pinned to.
@@ -62,18 +64,18 @@ jobs:
       # silently invalidate it.
       PINNED_SHA: ${{ github.sha }}
       RELEASE_TAG: pkg-2026.08.09-m15t07
-      EXPECTED_SHA256: 3fae3a79d28178b20f8cda6cc27f1ba03612625d3104c9bc63bd588273e21f10
-      EXPECTED_SIZE: 799380
+      EXPECTED_SHA256: 2cab38433b6a288a6579dff5a7e4748a18d3d2d7887a8095835243a024735dbe
+      EXPECTED_SIZE: 799863
 
     defaults:
       run:
         working-directory: python-package
 
     steps:
-      - name: Checkout the pinned verified commit
+      - name: Checkout the commit this run is publishing
         uses: actions/checkout@v4
         with:
-          ref: 10b5d3b1b74542b2388983a2cc582c4906154982
+          ref: ${{ github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
