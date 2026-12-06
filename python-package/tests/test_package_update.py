@@ -666,3 +666,40 @@ def test_release_workflow_manifest_points_at_the_trusted_repo():
     assert trusted.endswith("/teledrive-copy")
     assert trusted in workflow
     assert "drive-buddy-3579bf74" not in workflow
+
+
+def test_release_workflow_builds_the_commit_it_runs_on():
+    """The byte-identity gate is only meaningful if the build is the tree it describes.
+
+    A literal commit id in the checkout step pins the archive to old code, so the
+    gate can never pass for the current tree and the release is never published.
+    """
+    from pathlib import Path
+
+    workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/release.yml").read_text()
+    lines = workflow.splitlines()
+    start = next(i for i, line in enumerate(lines) if "actions/checkout" in line)
+    refs = [
+        line.split("ref:", 1)[1].strip()
+        for line in lines[start:start + 6]
+        if line.strip().startswith("ref:")
+    ]
+    assert refs, "the release workflow must say which commit it builds"
+    assert refs[0] == "${{ github.sha }}", (
+        "the release must be built from the commit the run executes on; a literal "
+        "commit id builds old code, so the byte-identity gate can never pass"
+    )
+    digest = [
+        line.split("EXPECTED_SHA256:", 1)[1].strip()
+        for line in lines
+        if line.strip().startswith("EXPECTED_SHA256:")
+    ]
+    assert digest and len(digest[0]) == 64 and all(c in "0123456789abcdef" for c in digest[0]), (
+        "EXPECTED_SHA256 must be a full 64-character lowercase hex digest"
+    )
+    size = [
+        line.split("EXPECTED_SIZE:", 1)[1].strip()
+        for line in lines
+        if line.strip().startswith("EXPECTED_SIZE:")
+    ]
+    assert size and size[0].isdigit() and int(size[0]) > 0, "EXPECTED_SIZE must be a byte count"
