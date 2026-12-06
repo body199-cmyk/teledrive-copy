@@ -1157,7 +1157,21 @@ class TelegramService:
         assert self.client
         if not message_ids:
             return
-        await self.client.delete_messages(chat, [int(i) for i in message_ids])
+        ids = [int(i) for i in message_ids]
+        await self.client.delete_messages(chat, ids)
+        # Telegram can accept the call and keep the messages (an admin without
+        # the delete right, or messages that are not the account's own) without
+        # raising. Read them back: any id that still exists was NOT deleted.
+        try:
+            after = await self.client.get_messages(chat, ids=ids)
+        except Exception as exc:  # noqa: BLE001 - a failed read-back proves nothing
+            _log.warning("delete read-back failed: %s", type(exc).__name__)
+            return
+        if not isinstance(after, (list, tuple)):
+            after = [after]
+        kept = [int(getattr(m, "id", 0) or 0) for m in after if m is not None]
+        if kept:
+            raise PermissionError(f"{len(kept)} message(s) were not deleted: {kept[:10]}")
 
     async def disconnect(self) -> None:
         await self._close_media_pool()
