@@ -1119,7 +1119,7 @@ class TransferManager:
         # refuses (a stale write left it Pending) is forced to Uploaded instead
         # of turning a posted lecture into a failure the next run posts again.
         self._queue.try_transition(item.id, "Verifying")
-        service.record_success(item, result)
+        await service.record_success_async(item, result)
         self._queue.force_state(
             item.id,
             "Uploaded",

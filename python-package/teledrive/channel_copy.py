@@ -396,6 +396,17 @@ def save_index_state(
         )
 
 
+def _on_loop_thread(aio: Any) -> bool:
+    """Whether the caller is already running on the shared event loop."""
+    check = getattr(aio, "on_loop_thread", None)
+    if check is None:
+        return False
+    try:
+        return bool(check())
+    except Exception:  # noqa: BLE001 - a broken probe must not stop a refresh
+        return False
+
+
 class ChannelCopyService:
     """Application service for the Telegram-channel destination."""
 
@@ -995,10 +1006,18 @@ class ChannelCopyService:
     # ---- index -------------------------------------------------------------
 
     def refresh_index(self, destination: str | int) -> dict[str, Any]:
-        """Rebuild and publish the lecture index for one destination."""
+        """Rebuild and publish the index; blocks until it is published.
+
+        Callers already on the shared loop (the copy workers) must await
+        :meth:`refresh_index_async` instead.
+        """
+        return self.ctx.aio.run(self.refresh_index_async(destination))
+
+    async def refresh_index_async(self, destination: str | int) -> dict[str, Any]:
+        """Rebuild and publish the lecture index, awaited on the shared loop."""
         client = self._telegram()
         chat_id = int(destination) if str(destination).lstrip("-").isdigit() else self._resolve_ref(destination).chat_id
-        info = self.ctx.aio.run(client.channel_info(chat_id))
+        info = await client.channel_info(chat_id)
         entries = index_entries(chat_id)
         parts = build_index_parts(
             entries,
@@ -1007,15 +1026,13 @@ class ChannelCopyService:
             header=f"{info.get('title') or 'فهرس المحاضرات'} — فهرس المحاضرات ({len(entries)})",
         )
         state = index_state(chat_id)
-        result = self.ctx.aio.run(
-            publish_index(
-                client,
-                chat_id,
-                parts,
-                previous_bottom_ids=state.get("bottom_ids", []),
-                previous_pinned_ids=state.get("pinned_ids", []),
-                pin=True,
-            )
+        result = await publish_index(
+            client,
+            chat_id,
+            parts,
+            previous_bottom_ids=state.get("bottom_ids", []),
+            previous_pinned_ids=state.get("pinned_ids", []),
+            pin=True,
         )
         save_index_state(
             chat_id,
@@ -1157,22 +1174,54 @@ class ChannelCopyService:
     # ---- post-upload bookkeeping -------------------------------------------
 
     def record_success(self, item: MediaItem, result: dict[str, Any]) -> None:
-        """Persist the destination message id and clean the local copy."""
+        """Persist the destination message id, clean the copy, refresh the index.
+
+        Safe from any thread. Called on the shared loop (where every copy
+        worker runs) the refresh is queued as a task on that same loop, because
+        blocking the loop on its own loop can never finish; the awaited form
+        :meth:`record_success_async` is what the worker uses.
+        """
+        self._record_success_bookkeeping(item, result)
+        self.maybe_refresh_index(item.destination_chat_id)
+
+    async def record_success_async(self, item: MediaItem, result: dict[str, Any]) -> None:
+        """The copy worker's form: the index refresh is finished when this returns."""
+        self._record_success_bookkeeping(item, result)
+        await self.maybe_refresh_index_async(item.destination_chat_id)
+
+    def _record_success_bookkeeping(self, item: MediaItem, result: dict[str, Any]) -> None:
         item.destination_message_id = _row_int(result.get("message_id"))
         item.sent_kind = str(result.get("kind") or "")
         db.upsert_item(item)
         cleanup_item(item.id)
-        self.maybe_refresh_index(item.destination_chat_id)
 
     def record_failure(self, item: MediaItem, reason: str) -> None:
         db.add_event(item.id, "copy", "failed", {"reason": str(reason)[:300]})
 
     def maybe_refresh_index(self, destination_chat_id: int, force: bool = False) -> bool:
-        """Refresh the index on a milestone or on a time boundary.
+        """Refresh the index from any thread; True when it ran or was queued.
 
-        Rebuilding on every upload would flood the channel with index copies;
-        never rebuilding leaves a stale index at the bottom. Every N files and
-        every N seconds keeps both bounded, and completion forces a refresh.
+        From an ordinary thread this blocks until the refresh is published.
+        From the shared loop it is scheduled as a task on that same loop: a
+        blocking wait there can never finish, which is exactly how the index
+        stopped refreshing during a real copy run.
+        """
+        coro = self.maybe_refresh_index_async(destination_chat_id, force)
+        aio = self.ctx.aio
+        if _on_loop_thread(aio):
+            aio.schedule(coro)
+            return True
+        return aio.run(coro)
+
+    async def maybe_refresh_index_async(
+        self, destination_chat_id: int, force: bool = False
+    ) -> bool:
+        """Awaitable form of :meth:`maybe_refresh_index` for loop-thread callers.
+
+        Refreshes on a milestone or on a time boundary: rebuilding on every
+        upload would flood the channel with index copies, and never rebuilding
+        leaves a stale index at the bottom. Every N files and every N seconds
+        keeps both bounded, and completion forces a refresh.
         """
         chat_id = int(destination_chat_id or 0)
         if not chat_id:
@@ -1199,7 +1248,7 @@ class ChannelCopyService:
             elif counts["done"] <= built:
                 return False
         try:
-            self.refresh_index(chat_id)
+            await self.refresh_index_async(chat_id)
             return True
         except Exception as exc:  # the index must never fail a copy run
             _log.warning("index refresh failed: %s", type(exc).__name__)
@@ -1556,4 +1605,3 @@ class ChannelCopyService:
             return result
         self._stall_streak = 0
         return result
-

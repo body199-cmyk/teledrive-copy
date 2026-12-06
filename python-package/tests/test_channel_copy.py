@@ -911,6 +911,9 @@ def test_a_bookkeeping_error_never_fails_a_posted_lecture(tmp_path, monkeypatch)
         def record_success(self, item, result):
             return None
 
+        async def record_success_async(self, item, result):
+            return None
+
         def gate_for(self, chat):
             return Gate()
 
@@ -966,6 +969,9 @@ def test_a_row_left_in_pending_still_ends_uploaded_after_a_post(tmp_path, monkey
             return {"message_id": 99, "kind": "video"}
 
         def record_success(self, item, result):
+            return None
+
+        async def record_success_async(self, item, result):
             return None
 
         def gate_for(self, chat):
