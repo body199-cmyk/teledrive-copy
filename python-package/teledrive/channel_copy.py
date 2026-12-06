@@ -418,6 +418,8 @@ class ChannelCopyService:
         self._stall_streak = 0
         #: Strikes per destination. A healthy channel must never mask a dead one.
         self._stall_by_destination: dict[int, int] = {}
+        #: One index publish at a time per channel (see refresh_index_async).
+        self._index_locks: dict[int, asyncio.Lock] = {}
         self.staging_budget = StagingBudget()
 
     # ---- connection helpers ------------------------------------------------
@@ -1016,9 +1018,22 @@ class ChannelCopyService:
         return self.ctx.aio.run(self.refresh_index_async(destination))
 
     async def refresh_index_async(self, destination: str | int) -> dict[str, Any]:
-        """Rebuild and publish the lecture index, awaited on the shared loop."""
-        client = self._telegram()
+        """Rebuild and publish the lecture index, awaited on the shared loop.
+
+        One publish at a time per channel. Two overlapping refreshes used to read
+        the same saved state, both publish, and the second save overwrote the
+        first, leaving the first one's messages in the channel as duplicate
+        indexes that no state named.
+        """
         chat_id = int(destination) if str(destination).lstrip("-").isdigit() else self._resolve_ref(destination).chat_id
+        lock = self._index_locks.get(chat_id)
+        if lock is None:
+            lock = self._index_locks[chat_id] = asyncio.Lock()
+        async with lock:
+            return await self._refresh_index_locked(chat_id)
+
+    async def _refresh_index_locked(self, chat_id: int) -> dict[str, Any]:
+        client = self._telegram()
         info = await client.channel_info(chat_id)
         entries = index_entries(chat_id)
         parts = build_index_parts(
