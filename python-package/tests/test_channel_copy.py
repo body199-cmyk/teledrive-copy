@@ -368,6 +368,23 @@ def test_a_failed_lookup_of_the_stored_message_never_reposts(tmp_path, monkeypat
     assert client.posts == []
 
 
+def test_read_back_refuses_a_destination_message_with_no_size_name_or_id(tmp_path):
+    """F-06: a read-back that lacks size, name or message id must not pass."""
+    service = _pipeline_service(_PipelineClient(size=24))
+    item, path = _lecture(tmp_path, 3, 24, "lecture.mp4")
+    probe = _video_probe()
+
+    ok = service._verify_posted(item, path, _PostedMessage(9, 24, "lecture.mp4"), "video", "x", probe)
+    assert ok["message_id"] == 9
+    for bad in (
+        _PostedMessage(9, 0, "lecture.mp4"),
+        _PostedMessage(9, 24, ""),
+        _PostedMessage(0, 24, "lecture.mp4"),
+    ):
+        with pytest.raises(Exception):
+            service._verify_posted(item, path, bad, "video", "x", probe)
+
+
 def test_status_line_reports_progress_and_last_source_message():
     db.upsert_item(_row(1, 1, state="Uploaded", dest_message_id=501))
     db.upsert_item(_row(2, 2, state="Pending"))
