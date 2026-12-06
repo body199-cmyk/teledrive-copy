@@ -34,7 +34,6 @@ from typing import Any, Iterable, Optional
 from . import database as db
 from .channel_index import IndexEntry, build_index_parts, publish_index
 from .config import (
-    COPY_DEDUPE_SCAN,
     COPY_KEEP_ORDER,
     COPY_INDEX_REFRESH_EVERY,
     COPY_INDEX_REFRESH_SECONDS,
@@ -167,40 +166,25 @@ class StagingBudget:
         self._staged = max(0, self._staged - size)
         self._room.set()
 
-    async def wait_for_room(self, size: int) -> None:
+    async def wait_for_room(self, size: int, interrupted: Any = None) -> None:
         """Block while staging this file would push the pile past the cap.
 
         A single file larger than the whole cap is staged anyway (the pile is
         empty by then), so one huge lecture can never deadlock the run.
+
+        ``interrupted`` is checked on every pass of the wait. It raises when the
+        operator stopped or paused, so a Stop ends the wait instead of waiting
+        for room that may never come.
         """
         size = max(0, int(size))
         while self._staged > 0 and self._staged + size > self.max_bytes:
+            if interrupted is not None:
+                interrupted()
             self._room.clear()
             try:
                 await asyncio.wait_for(self._room.wait(), timeout=0.25)
             except asyncio.TimeoutError:
                 continue
-
-
-def message_matches(message: Any, name: str, size: int) -> bool:
-    """True when this destination message IS the file we were about to post."""
-    document = getattr(message, "document", None)
-    if document is None:
-        return False
-    remote_size = _row_int(getattr(document, "size", 0))
-    if size and remote_size and remote_size != size:
-        return False
-    remote_name = ""
-    for attribute in getattr(document, "attributes", []) or []:
-        if type(attribute).__name__ == "DocumentAttributeFilename":
-            remote_name = str(getattr(attribute, "file_name", "") or "")
-            break
-    caption = str(getattr(message, "message", "") or "")
-    if name and remote_name and remote_name != name:
-        return False
-    if name and caption and caption != name:
-        return False
-    return bool(remote_size or remote_name or caption)
 
 
 def free_disk_bytes(path: Any) -> int | None:
@@ -410,6 +394,17 @@ def save_index_state(
                 now_iso(),
             ),
         )
+
+
+def _on_loop_thread(aio: Any) -> bool:
+    """Whether the caller is already running on the shared event loop."""
+    check = getattr(aio, "on_loop_thread", None)
+    if check is None:
+        return False
+    try:
+        return bool(check())
+    except Exception:  # noqa: BLE001 - a broken probe must not stop a refresh
+        return False
 
 
 class ChannelCopyService:
@@ -810,7 +805,12 @@ class ChannelCopyService:
         self.staging_budget.release(str(path))
 
     async def stage_upload(
-        self, item: MediaItem, path: Path, progress_cb: Any = None, workers: int | None = None
+        self,
+        item: MediaItem,
+        path: Path,
+        progress_cb: Any = None,
+        workers: int | None = None,
+        interrupted: Any = None,
     ) -> dict[str, Any]:
         """Push the bytes to Telegram WITHOUT posting a message.
 
@@ -822,7 +822,7 @@ class ChannelCopyService:
         probe = probe_media(path)
         name = item.original_name or path.name
         size = path.stat().st_size if path.exists() else int(item.size_bytes or 0)
-        await self.staging_budget.wait_for_room(size)
+        await self.staging_budget.wait_for_room(size, interrupted)
         streams = self.staging_budget.workers(
             COPY_UPLOAD_WORKERS if workers is None else workers,
             free_bytes=free_disk_bytes(path),
@@ -923,34 +923,30 @@ class ChannelCopyService:
         chat_id = int(item.destination_chat_id or 0)
         if not chat_id:
             return 0
-        label = name or item.original_name or (path.name if path else "")
-        size = int(item.size_bytes or 0)
-        if not size and path is not None and path.exists():
-            size = path.stat().st_size
-        if int(item.destination_message_id or 0):
-            try:
-                message = await client.get_message(chat_id, int(item.destination_message_id))
-            except Exception as exc:  # a lost id is what the scan below is for
-                _log.warning("destination id check failed: %s", type(exc).__name__)
-                message = None
-            if message is not None and message_matches(message, label, size):
-                return int(getattr(message, "id", 0) or 0)
-        claimed = {
-            int(row.destination_message_id)
-            for row in db.items_for_destination(chat_id)
-            if int(row.destination_message_id or 0) and row.id != item.id
-        }
+        # The stored destination id of this source message is the key. It is
+        # looked up by id, so it works however old the post is.
+        stored_id = int(item.destination_message_id or 0)
+        if not stored_id:
+            stored_id = next(
+                (
+                    int(row.destination_message_id or 0)
+                    for row in db.items_for_destination(chat_id, DESTINATION_TELEGRAM)
+                    if row.source_key and row.source_key == item.source_key
+                    and int(row.destination_message_id or 0)
+                ),
+                0,
+            )
+        if not stored_id:
+            return 0
         try:
-            async for message in client.iter_channel_documents(
-                chat_id, limit=COPY_DEDUPE_SCAN, newest=True
-            ):
-                mid = int(getattr(message, "id", 0) or 0)
-                if not mid or mid in claimed:
-                    continue
-                if message_matches(message, label, size):
-                    return mid
+            message = await client.get_message(chat_id, stored_id)
         except Exception as exc:
-            _log.warning("destination dedupe scan failed: %s", type(exc).__name__)
+            # Only "message not found" (None below) means the copy is gone and
+            # may be posted again. A failed lookup must not repost the file.
+            _log.warning("destination id check failed: %s", type(exc).__name__)
+            raise
+        if message is not None and getattr(message, "document", None) is not None:
+            return int(getattr(message, "id", 0) or 0)
         return 0
 
     def _verify_posted(
@@ -972,12 +968,21 @@ class ChannelCopyService:
                 break
         local_size = path.stat().st_size
         name = item.original_name or path.name
-        if remote_size and local_size and remote_size != local_size:
+        if not _row_int(getattr(message, "id", 0)):
+            raise TeleDriveError(
+                "destination returned no message id", "err.verify_failed"
+            )
+        if not remote_size or not remote_name:
+            raise TeleDriveError(
+                "destination message has no size or name to verify",
+                "err.verify_failed",
+            )
+        if local_size and remote_size != local_size:
             raise TeleDriveError(
                 f"destination size mismatch: sent {local_size} got {remote_size}",
                 "err.verify_failed",
             )
-        if remote_name and name and remote_name != name:
+        if name and remote_name != name:
             raise TeleDriveError(
                 f"destination name mismatch: sent {name} got {remote_name}",
                 "err.verify_failed",
@@ -1001,10 +1006,18 @@ class ChannelCopyService:
     # ---- index -------------------------------------------------------------
 
     def refresh_index(self, destination: str | int) -> dict[str, Any]:
-        """Rebuild and publish the lecture index for one destination."""
+        """Rebuild and publish the index; blocks until it is published.
+
+        Callers already on the shared loop (the copy workers) must await
+        :meth:`refresh_index_async` instead.
+        """
+        return self.ctx.aio.run(self.refresh_index_async(destination))
+
+    async def refresh_index_async(self, destination: str | int) -> dict[str, Any]:
+        """Rebuild and publish the lecture index, awaited on the shared loop."""
         client = self._telegram()
         chat_id = int(destination) if str(destination).lstrip("-").isdigit() else self._resolve_ref(destination).chat_id
-        info = self.ctx.aio.run(client.channel_info(chat_id))
+        info = await client.channel_info(chat_id)
         entries = index_entries(chat_id)
         parts = build_index_parts(
             entries,
@@ -1013,14 +1026,13 @@ class ChannelCopyService:
             header=f"{info.get('title') or 'فهرس المحاضرات'} — فهرس المحاضرات ({len(entries)})",
         )
         state = index_state(chat_id)
-        result = self.ctx.aio.run(
-            publish_index(
-                client,
-                chat_id,
-                parts,
-                previous_bottom_ids=state.get("bottom_ids", []),
-                pin=True,
-            )
+        result = await publish_index(
+            client,
+            chat_id,
+            parts,
+            previous_bottom_ids=state.get("bottom_ids", []),
+            previous_pinned_ids=state.get("pinned_ids", []),
+            pin=True,
         )
         save_index_state(
             chat_id,
@@ -1162,22 +1174,54 @@ class ChannelCopyService:
     # ---- post-upload bookkeeping -------------------------------------------
 
     def record_success(self, item: MediaItem, result: dict[str, Any]) -> None:
-        """Persist the destination message id and clean the local copy."""
+        """Persist the destination message id, clean the copy, refresh the index.
+
+        Safe from any thread. Called on the shared loop (where every copy
+        worker runs) the refresh is queued as a task on that same loop, because
+        blocking the loop on its own loop can never finish; the awaited form
+        :meth:`record_success_async` is what the worker uses.
+        """
+        self._record_success_bookkeeping(item, result)
+        self.maybe_refresh_index(item.destination_chat_id)
+
+    async def record_success_async(self, item: MediaItem, result: dict[str, Any]) -> None:
+        """The copy worker's form: the index refresh is finished when this returns."""
+        self._record_success_bookkeeping(item, result)
+        await self.maybe_refresh_index_async(item.destination_chat_id)
+
+    def _record_success_bookkeeping(self, item: MediaItem, result: dict[str, Any]) -> None:
         item.destination_message_id = _row_int(result.get("message_id"))
         item.sent_kind = str(result.get("kind") or "")
         db.upsert_item(item)
         cleanup_item(item.id)
-        self.maybe_refresh_index(item.destination_chat_id)
 
     def record_failure(self, item: MediaItem, reason: str) -> None:
         db.add_event(item.id, "copy", "failed", {"reason": str(reason)[:300]})
 
     def maybe_refresh_index(self, destination_chat_id: int, force: bool = False) -> bool:
-        """Refresh the index on a milestone or on a time boundary.
+        """Refresh the index from any thread; True when it ran or was queued.
 
-        Rebuilding on every upload would flood the channel with index copies;
-        never rebuilding leaves a stale index at the bottom. Every N files and
-        every N seconds keeps both bounded, and completion forces a refresh.
+        From an ordinary thread this blocks until the refresh is published.
+        From the shared loop it is scheduled as a task on that same loop: a
+        blocking wait there can never finish, which is exactly how the index
+        stopped refreshing during a real copy run.
+        """
+        coro = self.maybe_refresh_index_async(destination_chat_id, force)
+        aio = self.ctx.aio
+        if _on_loop_thread(aio):
+            aio.schedule(coro)
+            return True
+        return aio.run(coro)
+
+    async def maybe_refresh_index_async(
+        self, destination_chat_id: int, force: bool = False
+    ) -> bool:
+        """Awaitable form of :meth:`maybe_refresh_index` for loop-thread callers.
+
+        Refreshes on a milestone or on a time boundary: rebuilding on every
+        upload would flood the channel with index copies, and never rebuilding
+        leaves a stale index at the bottom. Every N files and every N seconds
+        keeps both bounded, and completion forces a refresh.
         """
         chat_id = int(destination_chat_id or 0)
         if not chat_id:
@@ -1204,7 +1248,7 @@ class ChannelCopyService:
             elif counts["done"] <= built:
                 return False
         try:
-            self.refresh_index(chat_id)
+            await self.refresh_index_async(chat_id)
             return True
         except Exception as exc:  # the index must never fail a copy run
             _log.warning("index refresh failed: %s", type(exc).__name__)
@@ -1405,15 +1449,14 @@ class ChannelCopyService:
         claimed = {_row_int(row["destination_message_id"]) for row in rows}
         claimed.discard(0)
         adopted = 0
-        cursor_index = 0
         for row in rows:
             if str(row["state"]) in ("Uploaded", "Skipped"):
                 continue
             name = str(row["original_name"] or "")
             size = _row_int(row["size_bytes"])
-            while cursor_index < len(posted):
-                message_id, posted_name, posted_size = posted[cursor_index]
-                cursor_index += 1
+            # Each unfinished row looks at every unclaimed document on its own,
+            # so one row that never reached the channel cannot hide the rest.
+            for message_id, posted_name, posted_size in posted:
                 if message_id in claimed:
                     continue
                 if posted_name == name and (not size or posted_size == size):
@@ -1472,6 +1515,10 @@ class ChannelCopyService:
         """
         if not getattr(self.ctx.telegram_auth, "authorized", False):
             return {"resumed": False, "reason": "telegram-not-connected"}
+        # The operator's pause holds: re-running the launch cells must not
+        # start a copy that was paused on purpose.
+        if self.ctx.queue_manager.status_label() == "paused":
+            return {"resumed": False, "reason": "operator-paused"}
         restore = self.restore_state()
         with db.cursor() as cursor:
             pending = cursor.execute(
@@ -1558,4 +1605,3 @@ class ChannelCopyService:
             return result
         self._stall_streak = 0
         return result
-
