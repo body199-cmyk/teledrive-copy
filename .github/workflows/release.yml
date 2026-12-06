@@ -64,8 +64,8 @@ jobs:
       # silently invalidate it.
       PINNED_SHA: ${{ github.sha }}
       RELEASE_TAG: pkg-2026.08.09-m15t07
-      EXPECTED_SHA256: 77d0a448a95b6fbc38fbbbc548b78b841952747d137293ac70a675c5ea9ad688
-      EXPECTED_SIZE: 806054
+      EXPECTED_SHA256: 331379facc53f0537dcf606defa46ab36ae1802e796396d94312fed67a601c40
+      EXPECTED_SIZE: 807325
 
     defaults:
       run:
