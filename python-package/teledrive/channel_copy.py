@@ -416,6 +416,8 @@ class ChannelCopyService:
         self._speed_samples: dict[int, tuple[float, int]] = {}
         self._benchmark: dict[str, Any] = {}
         self._stall_streak = 0
+        #: Strikes per destination. A healthy channel must never mask a dead one.
+        self._stall_by_destination: dict[int, int] = {}
         self.staging_budget = StagingBudget()
 
     # ---- connection helpers ------------------------------------------------
@@ -1605,57 +1607,159 @@ class ChannelCopyService:
         if not getattr(self.ctx.telegram_auth, "authorized", False):
             return {"state": "telegram-not-connected", "stalled": False, "pending": 0}
         with db.cursor() as cursor:
-            row = cursor.execute(
+            rows = cursor.execute(
+                # Per destination, not one global maximum: a channel that keeps
+                # posting used to hide a channel that had stopped completely.
                 # Every unfinished state counts, not a hand-written list: a row a
-                # kill left in Verifying used to be invisible here, so a watchdog
-                # with that row as the only work read zero and reported idle.
-                # Stopped stays out: a stop the operator asked for is final.
-                "SELECT COUNT(*) AS pending, MAX(updated_at) AS last_at FROM media_items "
+                # kill left in Verifying used to be invisible here. Stopped stays
+                # out, because a stop the operator asked for is final.
+                "SELECT destination_chat_id AS chat_id, COUNT(*) AS pending, "
+                "MAX(updated_at) AS last_at FROM media_items "
                 "WHERE destination_kind = ? AND state NOT IN "
-                "('Uploaded','Skipped','Stopped','Deleted')",
+                "('Uploaded','Skipped','Stopped','Deleted') "
+                "GROUP BY destination_chat_id",
                 (DESTINATION_TELEGRAM,),
-            ).fetchone()
-        pending = _row_int(row["pending"] if row is not None else 0)
+            ).fetchall()
+        now = datetime.now(timezone.utc)
+        pending = 0
+        silent_by: dict[int, float] = {}
+        for row in rows or []:
+            count = _row_int(row["pending"] if row is not None else 0)
+            if count <= 0:
+                continue
+            chat_id = _row_int(row["chat_id"] if row is not None else 0)
+            pending += count
+            silent = 0.0
+            last_at = str(row["last_at"] or "") if row is not None else ""
+            if last_at:
+                try:
+                    silent = max(0.0, (now - _parse_iso(last_at)).total_seconds())
+                except (TypeError, ValueError):
+                    silent = 0.0
+            silent_by[chat_id] = silent
         if pending <= 0:
             self._stall_streak = 0
+            self._stall_by_destination.clear()
             return {"state": "idle", "stalled": False, "pending": 0}
-        silent = 0.0
-        last_at = str(row["last_at"] or "") if row is not None else ""
-        if last_at:
-            try:
-                silent = max(0.0, (datetime.now(timezone.utc) - _parse_iso(last_at)).total_seconds())
-            except (TypeError, ValueError):
-                silent = 0.0
         # running is a METHOD on QueueManager: it asks whether a run future is
         # still alive. Testing the bound method itself is always true, which made
         # a killed run look busy forever and left the restart branch below dead.
         running = bool(self.ctx.queue_manager.running())
+        silent_now = {chat: value for chat, value in silent_by.items() if value >= COPY_STALL_SECONDS}
         result = {
             "state": "running",
             "stalled": False,
             "pending": pending,
             "running": running,
-            "silent_seconds": int(silent),
+            "silent_seconds": int(max(silent_by.values())) if silent_by else 0,
+            "silent_destinations": {str(chat): int(value) for chat, value in silent_by.items()},
+            "stalled_destinations": [],
             "status_line": self.status_line(),
         }
-        if running and silent >= COPY_STALL_SECONDS:
-            self._stall_streak += 1
+        if not running:
+            self._stall_streak = 0
+            self._stall_by_destination.clear()
+            result["state"] = "restarted"
+            result["auto_resume"] = self.auto_resume()
+            return result
+        for chat in list(self._stall_by_destination):
+            if chat not in silent_now:
+                self._stall_by_destination[chat] = 0
+        if not silent_now:
+            self._stall_streak = 0
+            return result
+        named: list[int] = []
+        advanced: list[dict[str, Any]] = []
+        for chat in sorted(silent_now):
+            strikes = int(self._stall_by_destination.get(chat, 0)) + 1
+            self._stall_by_destination[chat] = strikes
+            if strikes < 2:
+                continue
+            named.append(chat)
+            if strikes >= 3:
+                moved = self._advance_past_stuck(chat)
+                if moved:
+                    advanced.append(moved)
+                    self._stall_by_destination[chat] = 0
+        # One silent cycle is already worth saying out loud, which is what the
+        # single-destination case has always done. A destination is only NAMED as
+        # stalled on its second strike, and only its stuck row is parked on the
+        # third, so a healthy channel keeps the run alive in between.
+        if silent_now:
             result["stalled"] = True
             result["state"] = "stalled"
+            result["stalled_destinations"] = named
+            if advanced:
+                result["advanced_rows"] = advanced
             print(
-                f"copy: no progress for {silent / 60:.0f} min with {pending} pending "
-                f"(strike {self._stall_streak})",
+                f"copy: {len(silent_now)} destination(s) silent for "
+                f"{int(max(silent_now.values())) / 60:.0f} min with {pending} pending "
+                f"(strikes {[(c, self._stall_by_destination.get(c, 0)) for c in sorted(silent_now)]})",
                 flush=True,
             )
+        # The whole run stops only when EVERY destination with work is silent, and
+        # only on the second such cycle. One dead channel must never end a run
+        # that is still delivering into another.
+        if silent_now and len(silent_now) == len(silent_by):
+            self._stall_streak += 1
             if self._stall_streak >= 2:
                 self.ctx.queue_manager.stop()
                 self._stall_streak = 0
                 result["state"] = "stopped-stalled"
-            return result
-        if not running:
+        else:
             self._stall_streak = 0
-            result["state"] = "restarted"
-            result["auto_resume"] = self.auto_resume()
-            return result
-        self._stall_streak = 0
         return result
+
+    def _advance_past_stuck(self, destination_chat_id: int) -> dict[str, Any] | None:
+        """Park the row holding a destination's order gate, then move past it.
+
+        The row is marked NeedsRetry with a reason, so it stays visible as
+        unfinished, appears in the final report and shows as a gap in the index.
+        Nothing is deleted and nothing is skipped silently. The advance is handed
+        to the runtime loop because that is where the gate's waiters are woken.
+        """
+        gate = self.gate_for(int(destination_chat_id))
+        seq = int(gate.next_seq)
+        with db.cursor() as cursor:
+            row = cursor.execute(
+                "SELECT id FROM media_items WHERE destination_kind = ? AND destination_chat_id = ? "
+                "AND state NOT IN ('Uploaded','Skipped','Stopped','Deleted') "
+                "AND dest_seq = ? LIMIT 1",
+                (DESTINATION_TELEGRAM, int(destination_chat_id), seq),
+            ).fetchone()
+        if row is None:
+            return None
+        item_id = str(row["id"])
+        reason = f"stalled at position {seq}"
+        try:
+            self.ctx.queue_manager.transition(
+                item_id,
+                "NeedsRetry",
+                reason=reason,
+                last_error=f"no progress at this position for {int(COPY_STALL_SECONDS)}s",
+            )
+        except Exception as exc:  # noqa: BLE001 - a watchdog must never raise
+            _log.warning("watchdog could not park %s: %s", item_id, type(exc).__name__)
+            return None
+        self._advance_gate_on_loop(gate, seq)
+        return {"id": item_id, "destination": int(destination_chat_id), "seq": seq, "reason": reason}
+
+    def _advance_gate_on_loop(self, gate: "OrderGate", seq: int) -> None:
+        """Run gate.advance on the shared loop; close the coroutine if there is none."""
+        coro = gate.advance(seq)
+        aio = getattr(self.ctx, "aio", None)
+        for name in ("run", "submit"):
+            runner = getattr(aio, name, None)
+            if runner is None:
+                continue
+            try:
+                runner(coro)
+                return
+            except TypeError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("watchdog gate advance failed: %s", type(exc).__name__)
+                break
+        close = getattr(coro, "close", None)
+        if close:
+            close()
