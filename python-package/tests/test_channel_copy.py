@@ -385,6 +385,42 @@ def test_read_back_refuses_a_destination_message_with_no_size_name_or_id(tmp_pat
             service._verify_posted(item, path, bad, "video", "x", probe)
 
 
+class _IndexTelegram:
+    def __init__(self) -> None:
+        self.next_id = 100
+        self.deleted: list[int] = []
+
+    async def send_channel_text(self, chat, text, reply_to=None):
+        self.next_id += 1
+        return SimpleNamespace(id=self.next_id)
+
+    async def pin_channel_message(self, chat, message_id):
+        return None
+
+    async def delete_channel_messages(self, chat, ids):
+        self.deleted.extend(int(i) for i in ids)
+
+
+def test_a_refresh_removes_every_older_index_part():
+    """F-07: a refresh deletes the older pinned parts too, not only the old bottom copies."""
+    from teledrive.channel_index import publish_index
+
+    telegram = _IndexTelegram()
+    first = asyncio.run(publish_index(telegram, 5, ["part one", "part two"]))
+    second = asyncio.run(
+        publish_index(
+            telegram,
+            5,
+            ["part one", "part two"],
+            previous_bottom_ids=first["bottom_ids"],
+            previous_pinned_ids=first["pinned_ids"],
+        )
+    )
+
+    assert sorted(telegram.deleted) == sorted(first["pinned_ids"] + first["bottom_ids"])
+    assert not set(telegram.deleted) & set(second["pinned_ids"] + second["bottom_ids"])
+
+
 def test_status_line_reports_progress_and_last_source_message():
     db.upsert_item(_row(1, 1, state="Uploaded", dest_message_id=501))
     db.upsert_item(_row(2, 2, state="Pending"))
