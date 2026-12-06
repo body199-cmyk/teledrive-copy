@@ -3,14 +3,14 @@
 > أداة تعمل من **Google Colab** لنقل ملفات Telegram إلى Google Drive، مع لوحة تحكم لمتابعة المهام، بالإضافة إلى تحميل ملفات من روابط خارجية مدعومة مباشرةً إلى Drive.
 
 <p align="center">
-  <a href="https://colab.research.google.com/github/body199-cmyk/drive-buddy-3579bf74/blob/main/public/TeleDrive.ipynb">
+  <a href="https://colab.research.google.com/github/body199-cmyk/teledrive-copy/blob/main/public/TeleDrive.ipynb">
     <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open TeleDrive in Google Colab">
   </a>
 </p>
 
 ## 🚀 التشغيل — افتح أحدث Notebook من هنا
 
-**[اضغط لفتح TeleDrive مباشرةً في Google Colab](https://colab.research.google.com/github/body199-cmyk/drive-buddy-3579bf74/blob/main/public/TeleDrive.ipynb)**
+**[اضغط لفتح TeleDrive مباشرةً في Google Colab](https://colab.research.google.com/github/body199-cmyk/teledrive-copy/blob/main/public/TeleDrive.ipynb)**
 
 هذا الرابط يشير إلى ملف `public/TeleDrive.ipynb` على فرع `main`، لذلك يفتح آخر نسخة محفوظة من النوت‌بوك بعد تحديث المستودع. الخطوة 1 تتحقق من حزمة الإصدار المنشور ثم تجلب **أحدث commit على main** وتتحقق من أرشيف المصدر وبنية الملفات وصلاحية Python، وتستبدل كود Python بالكامل بكود هذا الـ commit قبل تشغيل التطبيق. إذا تعذّر التحقق أو فشل CI تتوقف الخلية بدل تشغيل نسخة قديمة بصمت. لا يمكن ضمان عمل الخدمة عند تعطل GitHub أو Colab.
 
@@ -47,7 +47,7 @@
 
 ## خطوات التشغيل
 
-1. افتح [أحدث Notebook في Colab](https://colab.research.google.com/github/body199-cmyk/drive-buddy-3579bf74/blob/main/public/TeleDrive.ipynb).
+1. افتح [أحدث Notebook في Colab](https://colab.research.google.com/github/body199-cmyk/teledrive-copy/blob/main/public/TeleDrive.ipynb).
 2. شغّل **الخطوات 1 ثم 2 ثم 3 ثم 4** بالترتيب، وانتظر اكتمال كل خطوة. لا تستخدم **Run all** لأن النوتبوك يحتوي خلايا اختيارية للتنظيف والإغلاق.
 3. في الخطوة 1 انتظر تنزيل الحزمة والتحقق منها، ثم تأكد أن الخطوة 1 تعرض `Latest main source installed (archive validated)`. إذا فشلت أي خطوة، لا تشغّل الواجهة.
 4. وافق على ربط Google Drive عندما يطلب Colab ذلك.
@@ -75,10 +75,10 @@
 
 | الغرض | الرابط |
 |---|---|
-| **فتح أحدث Notebook في Colab** | [فتح TeleDrive](https://colab.research.google.com/github/body199-cmyk/drive-buddy-3579bf74/blob/main/public/TeleDrive.ipynb) |
-| Notebook على GitHub | [public/TeleDrive.ipynb](https://github.com/body199-cmyk/drive-buddy-3579bf74/blob/main/public/TeleDrive.ipynb) |
-| جميع إصدارات الحزمة | [GitHub Releases](https://github.com/body199-cmyk/drive-buddy-3579bf74/releases) |
-| الإصدار المستقر الذي تحدّثه عملية النشر | [الحزمة وملف manifest](https://github.com/body199-cmyk/drive-buddy-3579bf74/releases/tag/pkg-2026.08.09-m15t07) |
+| **فتح أحدث Notebook في Colab** | [فتح TeleDrive](https://colab.research.google.com/github/body199-cmyk/teledrive-copy/blob/main/public/TeleDrive.ipynb) |
+| Notebook على GitHub | [public/TeleDrive.ipynb](https://github.com/body199-cmyk/teledrive-copy/blob/main/public/TeleDrive.ipynb) |
+| جميع إصدارات الحزمة | [GitHub Releases](https://github.com/body199-cmyk/teledrive-copy/releases) |
+| الإصدار المستقر الذي تحدّثه عملية النشر | [الحزمة وملف manifest](https://github.com/body199-cmyk/teledrive-copy/releases/tag/pkg-2026.08.09-m15t07) |
 | Google Colab | [colab.research.google.com](https://colab.research.google.com/) |
 | Telegram API | [my.telegram.org/apps](https://my.telegram.org/apps) |
 | Google Drive | [drive.google.com](https://drive.google.com/) |
@@ -117,4 +117,4 @@
 
 ---
 
-**المستودع الرسمي:** [body199-cmyk/drive-buddy-3579bf74](https://github.com/body199-cmyk/drive-buddy-3579bf74) · **افتح أحدث Notebook:** [Google Colab](https://colab.research.google.com/github/body199-cmyk/drive-buddy-3579bf74/blob/main/public/TeleDrive.ipynb)
+**المستودع الرسمي:** [body199-cmyk/drive-buddy-3579bf74](https://github.com/body199-cmyk/drive-buddy-3579bf74) · **افتح أحدث Notebook:** [Google Colab](https://colab.research.google.com/github/body199-cmyk/teledrive-copy/blob/main/public/TeleDrive.ipynb)
