@@ -1079,7 +1079,7 @@ else:
             _old_tunnel is not None
             and _old_tunnel.poll() is None
             and isinstance(_old_url, str)
-            and bool(re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com", _old_url, re.I))
+            and bool(re.fullmatch(r"https://[a-z0-9-]+\\.trycloudflare\\.com", _old_url, re.I))
             and globals().get("_teledrive_tunnel_port") == _port
             and globals().get("_teledrive_tunnel_ctx_id") == id(ctx)
         )
@@ -1123,7 +1123,7 @@ else:
                     _line = _tunnel_log.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                _match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", _line, re.I)
+                _match = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", _line, re.I)
                 if _match:
                     _tunnel_url = _match.group(0)
                     break

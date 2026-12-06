@@ -102,7 +102,7 @@ function Index() {
             هنا. لا تحتاج إلى كتابة كود، لكن تشغيل Colab والربط الأولي ما زالا يحتاجان خطوات يدوية.
           </p>
           <a
-            href="https://colab.research.google.com/github/body199-cmyk/drive-buddy-3579bf74/blob/main/public/TeleDrive.ipynb"
+            href="https://colab.research.google.com/github/body199-cmyk/teledrive-copy/blob/main/public/TeleDrive.ipynb"
             target="_blank"
             rel="noreferrer"
             className="mb-3 inline-flex w-full items-center justify-center rounded-md bg-primary px-5 py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 sm:w-auto"
@@ -142,7 +142,7 @@ function Index() {
           </p>
           <div className="grid gap-3 sm:grid-cols-3">
             <a
-              href="https://colab.research.google.com/github/body199-cmyk/drive-buddy-3579bf74/blob/main/public/TeleDrive.ipynb"
+              href="https://colab.research.google.com/github/body199-cmyk/teledrive-copy/blob/main/public/TeleDrive.ipynb"
               target="_blank"
               rel="noreferrer"
               className="rounded-xl border border-border bg-card p-4 text-sm font-semibold hover:border-primary"

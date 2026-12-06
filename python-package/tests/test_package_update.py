@@ -655,3 +655,14 @@ def test_latest_with_newer_build_run_id_beats_pinned(tmp_path, clean_modules):
     assert LATEST_TAG in lines[0]
     assert (tmp_path / "teledrive_v4.5.zip").read_bytes() == PKG_BYTES
     assert ARCHIVE_URL not in calls
+
+
+def test_release_workflow_manifest_points_at_the_trusted_repo():
+    """F-03: the manifest archive_url must sit under the repo the notebook trusts."""
+    from pathlib import Path
+
+    workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/release.yml").read_text()
+    trusted = NS["PKG_RELEASE_BASE"].split("/releases/")[0]
+    assert trusted.endswith("/teledrive-copy")
+    assert trusted in workflow
+    assert "drive-buddy-3579bf74" not in workflow
