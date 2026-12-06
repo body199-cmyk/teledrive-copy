@@ -1054,6 +1054,7 @@ class ChannelCopyService:
                 "entries": len(entries),
                 "parts": len(parts),
                 "undeleted": len(undeleted),
+                "pin_failed": bool(result.get("pin_failed")),
             },
         )
         return {
@@ -1063,6 +1064,7 @@ class ChannelCopyService:
             "pinned_ids": result.get("pinned_ids", []),
             "bottom_ids": result.get("bottom_ids", []),
             "undeleted_ids": undeleted,
+            "pin_failed": bool(result.get("pin_failed")),
         }
 
     # ---- progress ----------------------------------------------------------
