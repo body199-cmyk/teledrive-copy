@@ -1026,15 +1026,13 @@ class ChannelCopyService:
             header=f"{info.get('title') or 'فهرس المحاضرات'} — فهرس المحاضرات ({len(entries)})",
         )
         state = index_state(chat_id)
-        result = self.ctx.aio.run(
-            publish_index(
-                client,
-                chat_id,
-                parts,
-                previous_bottom_ids=state.get("bottom_ids", []),
-                previous_pinned_ids=state.get("pinned_ids", []),
-                pin=True,
-            )
+        result = await publish_index(
+            client,
+            chat_id,
+            parts,
+            previous_bottom_ids=state.get("bottom_ids", []),
+            previous_pinned_ids=state.get("pinned_ids", []),
+            pin=True,
         )
         save_index_state(
             chat_id,
@@ -1607,4 +1605,3 @@ class ChannelCopyService:
             return result
         self._stall_streak = 0
         return result
-
