@@ -433,7 +433,8 @@ def test_http_endpoints(ctx):
     client = _client(ctx)
     page = client.get("/")
     assert page.status_code == 200
-    assert "TeleDrive v5.0 Turbo" in page.text
+    assert "TeleDrive v6" in page.text
+    assert "Turbo" not in page.text
     # The remote pairing capability must never be embedded in served HTML.
     assert ctx.remote_control_token not in page.text
 
@@ -833,4 +834,3 @@ def test_colab_proxy_same_origin_fallback_works_without_fetch_metadata():
             },
         )
         assert cross_site.status_code == 401
-
