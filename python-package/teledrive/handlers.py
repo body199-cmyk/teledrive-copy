@@ -883,6 +883,36 @@ class Handlers:
 
         return render(self.call("flow.sync"))
 
+    # ---- channels: add once, then reuse ------------------------------------
+    #
+    # Dashboard-only surface: these are called by the web dashboard's own
+    # endpoints, not through the action bridge, because the Gradio shell has
+    # no channel card and every ready action there must be wired to a control.
+    # They therefore reach the service directly instead of going through
+    # ``self.call``, which resolves a declared action id.
+
+    def h_channel_add(self, source: str = "", note: str = ""):
+        entry = self.ctx.channel_copy.save_channel(
+            str(source or "").strip(), str(note or "").strip()
+        )
+        return {"added": entry, "channels": self.ctx.channel_copy.list_channels()}
+
+    def h_channel_list(self):
+        return {"channels": self.ctx.channel_copy.list_channels()}
+
+    def h_channel_remove(self, chat_id: str = ""):
+        result = self.ctx.channel_copy.forget_channel(str(chat_id or "").strip())
+        return {"result": result, "channels": self.ctx.channel_copy.list_channels()}
+
+    def h_channel_upload(self, destination: str = "", path: str = "", caption: str = ""):
+        result = self.ctx.channel_copy.upload_file(
+            str(destination or "").strip(),
+            str(path or "").strip(),
+            str(caption or "").strip(),
+        )
+        return {"result": result}
+
+
 
 def _quota_view(quota: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Read-only quota line shared by the refresh handler and the shell seed."""
