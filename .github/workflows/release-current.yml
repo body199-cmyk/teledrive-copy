@@ -36,7 +36,7 @@ jobs:
       # STABLE tag: keep in lockstep with PKG_RELEASE_TAG in
       # teledrive/notebook_cells.py (Cell 1). Never a per-run tag.
       RELEASE_TAG: pkg-2026.08.09-m15t07
-      PRODUCT_VERSION: 5.0.0
+      PRODUCT_VERSION: 6.0.0
       REPOSITORY: ${{ github.repository }}
 
     defaults:
