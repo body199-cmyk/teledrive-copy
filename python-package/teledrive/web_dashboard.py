@@ -59,6 +59,7 @@ from pathlib import Path
 
 import json
 import socket
+import tempfile
 import threading
 import time
 from typing import Any
@@ -844,6 +845,32 @@ th,td{text-align:right;padding:8px;border-bottom:1px solid var(--border);vertica
       <div class="msg" id="copyMsg" role="status"></div>
       <p class="note" id="copyStatus">لا يوجد نسخ مسجّل بعد.</p>
     </div>
+
+    <div class="card" id="channelsCard" aria-labelledby="channelsTitle">
+      <div class="section-head"><span class="step-badge">➕</span><div><h3 id="channelsTitle">قنواتي المحفوظة ورفع ملف</h3><p>أضف القناة مرة واحدة بالرابط أو المعرّف، فتظهر في القائمة وتُستخدم في النسخ والرفع بدون كتابة الرابط كل مرة. والرفع يرسل ملفًا واحدًا إلى القناة الآن: الفيديو يصل فيديو يعمل مباشرة، وأي ملف آخر يصل باسمه الأصلي.</p></div></div>
+      <div class="row">
+        <input id="channelSource" class="field" dir="ltr" placeholder="رابط القناة أو معرّفها: https://t.me/... أو @name أو -100..." aria-label="رابط القناة أو معرّفها">
+        <input id="channelNote" class="field" placeholder="ملاحظة لنفسك (اختياري)" aria-label="ملاحظة على القناة">
+        <button id="btnChannelAdd" type="button">➕ إضافة القناة</button>
+        <button class="alt" id="btnChannelRefresh" type="button">↻ تحديث القائمة</button>
+      </div>
+      <div class="msg" id="channelMsg" role="status"></div>
+      <div class="scroll-pane" id="channelPane" tabindex="0" aria-label="قائمة القنوات المحفوظة">
+        <table><thead><tr><th>القناة</th><th>المعرّف</th><th>الرفع مسموح</th><th>حذف من القائمة</th></tr></thead>
+        <tbody id="channelBody"><tr><td colspan="4" class="note">لا توجد قنوات محفوظة بعد — أضف قناة من الأعلى.</td></tr></tbody></table>
+      </div>
+      <div class="row">
+        <select id="uploadDestination" class="field" aria-label="القناة التي سيُرفع إليها الملف"></select>
+        <input id="uploadCaption" class="field" placeholder="تعليق على الملف (اختياري)" aria-label="تعليق على الملف">
+      </div>
+      <div class="row">
+        <input type="file" id="uploadFile" aria-label="اختر ملفًا من جهازك">
+        <input id="uploadPath" class="field" dir="ltr" placeholder="أو مسار ملف داخل كولاب: /content/lesson.mp4" aria-label="مسار ملف داخل كولاب">
+        <button id="btnChannelUpload" type="button">⬆️ رفع الملف الآن</button>
+      </div>
+      <div class="msg" id="uploadMsg" role="status"></div>
+      <p class="note">الملف المرفوع من جهازك يُنسخ أولًا إلى مجلد <span dir="ltr">teledrive_uploads</span> داخل كولاب ثم يُرسل إلى القناة. لا يُحذف شيء أُرسل بالفعل، ويمكنك إعادة المحاولة بنفس الملف إذا فشل الإرسال.</p>
+    </div>
     <p class="note">بيانات الدخول السرية لا تمر عبر هذه الواجهة. يجب اختيار مجلد Drive قبل إضافة العناصر إلى الطابور.</p>
   </section>
 
@@ -1611,6 +1638,117 @@ bindCopyButton("btnCopyStop","copy.stop",false);
 bindCopyButton("btnCopyStatus","copy.status",false);
 bindCopyButton("btnCopyIndex","copy.refresh_index","destination");
 bindCopyButton("btnCopyBenchmark","copy.benchmark",false);
+
+// ---- saved channels + one-file upload -------------------------------------
+function channelTitle(item){ return (item && item.title) ? item.title : ("قناة " + ((item && item.id) || "")); }
+function clearNode(node){ while(node && node.firstChild) node.removeChild(node.firstChild); }
+function tableCell(text, direction){
+  const cell=document.createElement("td");
+  if(direction) cell.dir=direction;
+  cell.textContent=text;
+  return cell;
+}
+function renderChannels(list){
+  const body=$("channelBody"), pick=$("uploadDestination");
+  if(body){
+    clearNode(body);
+    if(!list || !list.length){
+      const row=document.createElement("tr");
+      const cell=document.createElement("td");
+      cell.colSpan=4; cell.className="note";
+      cell.textContent="لا توجد قنوات محفوظة بعد — أضف قناة من الأعلى.";
+      row.appendChild(cell); body.appendChild(row);
+    }else{
+      list.forEach(function(item){
+        const row=document.createElement("tr");
+        row.appendChild(tableCell(channelTitle(item)));
+        row.appendChild(tableCell(String(item.id), "ltr"));
+        row.appendChild(tableCell(item.can_post?"نعم":"لا (قراءة فقط)"));
+        const holder=document.createElement("td");
+        const remove=document.createElement("button");
+        remove.type="button"; remove.className="alt small"; remove.textContent="حذف من القائمة";
+        remove.addEventListener("click",function(){ channelsOp("remove",{chat_id:item.id}); });
+        holder.appendChild(remove);
+        row.appendChild(holder);
+        body.appendChild(row);
+      });
+    }
+  }
+  if(pick){
+    const current=pick.value;
+    clearNode(pick);
+    const blank=document.createElement("option");
+    blank.value=""; blank.textContent="اختر قناة محفوظة للرفع";
+    pick.appendChild(blank);
+    (list||[]).forEach(function(item){
+      const option=document.createElement("option");
+      option.value=String(item.id);
+      option.textContent=channelTitle(item)+" :: "+item.id;
+      pick.appendChild(option);
+    });
+    if(current) pick.value=current;
+  }
+}
+async function channelsOp(op, payload){
+  const message=$("channelMsg");
+  if(message){message.className="msg";message.textContent="جارٍ التنفيذ…";}
+  try{
+    const body=Object.assign({op:op}, payload||{});
+    const data=await postJson("api/channels", body);
+    const ok=!!(data && data.ok);
+    if(data && data.channels) renderChannels(data.channels);
+    if(message){
+      message.className="msg "+(ok?"ok":"err");
+      message.textContent=(ok?"✅ ":"⚠️ ")+((data && data.message) || (ok ? "تم" : "تعذر التنفيذ"));
+    }
+    return data;
+  }catch(_error){
+    if(message){message.className="msg err";message.textContent="تعذر الاتصال بـ Runtime. تأكد من تشغيل Colab ثم أعد المحاولة.";}
+    return null;
+  }
+}
+async function uploadNow(){
+  const message=$("uploadMsg"), button=$("btnChannelUpload");
+  const destination=($("uploadDestination").value||"").trim();
+  const caption=($("uploadCaption").value||"").trim();
+  const runtimePath=($("uploadPath").value||"").trim();
+  const fileInput=$("uploadFile");
+  const file=(fileInput && fileInput.files && fileInput.files[0]) || null;
+  if(!destination){ if(message){message.className="msg err";message.textContent="اختر قناة محفوظة أولًا (أضفها من الأعلى إن لم تكن في القائمة).";} return; }
+  if(!file && !runtimePath){ if(message){message.className="msg err";message.textContent="اختر ملفًا من جهازك أو اكتب مسار ملف داخل كولاب.";} return; }
+  if(button) button.disabled=true;
+  if(message){message.className="msg";message.textContent="جارٍ الرفع… لا تغلق الصفحة حتى تظهر النتيجة.";}
+  try{
+    let data=null;
+    if(file){
+      const query=new URLSearchParams({destination:destination,caption:caption,filename:file.name});
+      const response=await fetch("api/channel-upload?"+query.toString(),{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:file});
+      data=await response.json().catch(function(){return {};});
+    }else{
+      data=await postJson("api/channels",{op:"upload_path",destination:destination,path:runtimePath,caption:caption});
+    }
+    const ok=!!(data && data.ok);
+    const result=(data && data.result) || {};
+    if(message){
+      message.className="msg "+(ok?"ok":"err");
+      if(ok){
+        message.textContent="✅ تم رفع "+(result.name || (file && file.name) || "الملف")+" إلى "+channelTitle(result||{title:destination})
+          +(result.message_id?(" — رقم الرسالة "+result.message_id):"");
+      }else{
+        message.textContent="⚠️ "+((data && data.message) || "تعذر رفع الملف");
+      }
+    }
+    if(ok && fileInput) fileInput.value="";
+  }catch(_error){
+    if(message){message.className="msg err";message.textContent="تعذر الاتصال بـ Runtime أثناء الرفع. تأكد من تشغيل Colab ثم أعد المحاولة.";}
+  }finally{ if(button) button.disabled=false; }
+}
+if($("btnChannelAdd")) $("btnChannelAdd").addEventListener("click",function(){
+  channelsOp("add",{source:($("channelSource").value||"").trim(), note:($("channelNote").value||"").trim()});
+});
+if($("btnChannelRefresh")) $("btnChannelRefresh").addEventListener("click",function(){ channelsOp("list",{}); });
+if($("btnChannelUpload")) $("btnChannelUpload").addEventListener("click",uploadNow);
+channelsOp("list",{});
 // Progress without pressing anything: the engine's own line, every 5 seconds.
 setInterval(async function(){
   if(document.visibilityState!=="visible") return;
@@ -2581,6 +2719,97 @@ def create_web_app(ctx: Any):
     @app.post("/api/action")
     def api_action(payload: dict):
         return JSONResponse(bridge.action(payload), headers=_NO_STORE)
+
+    @app.post("/api/channels")
+    def api_channels(payload: dict):
+        """The saved channel list, and one-file upload by a path inside the runtime."""
+        data = payload if isinstance(payload, dict) else {}
+        op = str(data.get("op") or "list").strip().lower()
+        try:
+            if op == "list":
+                return JSONResponse({"ok": True, **ctx.handlers.h_channel_list()}, headers=_NO_STORE)
+            if op == "add":
+                result = ctx.handlers.h_channel_add(
+                    str(data.get("source") or ""), str(data.get("note") or "")
+                )
+                return JSONResponse({"ok": True, **result}, headers=_NO_STORE)
+            if op == "remove":
+                result = ctx.handlers.h_channel_remove(str(data.get("chat_id") or ""))
+                return JSONResponse({"ok": True, **result}, headers=_NO_STORE)
+            if op == "upload_path":
+                result = ctx.handlers.h_channel_upload(
+                    str(data.get("destination") or ""),
+                    str(data.get("path") or ""),
+                    str(data.get("caption") or ""),
+                )
+                return JSONResponse({"ok": True, **result}, headers=_NO_STORE)
+        except Exception as error:  # the panel shows the reason, the runtime keeps running
+            _log.warning("channel action %s failed: %s", op, redact(str(error)))
+            return JSONResponse(
+                {"ok": False, "message": str(error) or "تعذر تنفيذ الطلب."},
+                status_code=400,
+                headers=_NO_STORE,
+            )
+        return JSONResponse(
+            {"ok": False, "message": "طلب غير معروف."}, status_code=400, headers=_NO_STORE
+        )
+
+    async def _channel_upload(
+        request,
+        destination="",
+        caption="",
+        filename="",
+    ):
+        """Stream a file from his computer into this runtime, then post it.
+
+        The bytes are the request body, not JSON, so a large video never has to
+        be base64'd through a dict. The copy is kept in the upload folder after
+        a failed post so the same file can be retried; nothing already sent to
+        a channel is ever deleted.
+        """
+        safe_name = Path(str(filename or "").replace("\\", "/")).name.strip() or "upload.bin"
+        folder = Path(tempfile.gettempdir()) / "teledrive_uploads"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / safe_name
+        stem, suffix = target.stem, target.suffix
+        counter = 1
+        while target.exists():
+            target = folder / ("%s-%d%s" % (stem, counter, suffix))
+            counter += 1
+        written = 0
+        try:
+            with target.open("wb") as handle:
+                async for chunk in request.stream():
+                    if chunk:
+                        handle.write(chunk)
+                        written += len(chunk)
+            result = ctx.handlers.h_channel_upload(
+                str(destination or ""), str(target), str(caption or "")
+            )
+            return JSONResponse(
+                {"ok": True, "saved_as": str(target), "bytes": written, **result},
+                headers=_NO_STORE,
+            )
+        except Exception as error:  # same rule: report, never take the runtime down
+            _log.warning("channel upload failed: %s", redact(str(error)))
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "message": str(error) or "تعذر رفع الملف.",
+                    "saved_as": str(target),
+                },
+                status_code=400,
+                headers=_NO_STORE,
+            )
+
+    # FastAPI reads annotations when the route is registered, and this module
+    # keeps its fastapi import inside the builder, so the annotations are set
+    # here as real types instead of strings the resolver cannot see. Without
+    # that, ``request`` would be read as a required query parameter.
+    _channel_upload.__annotations__.update(
+        request=Request, destination=str, caption=str, filename=str
+    )
+    app.add_api_route("/api/channel-upload", _channel_upload, methods=["POST"])
 
     @app.post("/api/telegram/auth")
     def api_telegram_auth(payload: dict):
