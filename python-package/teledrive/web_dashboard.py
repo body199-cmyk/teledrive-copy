@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""TeleDrive v5.0 Turbo — Modern Web Dashboard (FastAPI + AJAX Polling).
+"""TeleDrive v6 — Modern Web Dashboard (FastAPI + AJAX Polling).
 
 Provenance: merged from the owner's Google Drive WebUI bridge payload
 (``TeleDrive_WebUI_GitHub_Bridge.ipynb``), then adapted to this package's
@@ -235,7 +235,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TeleDrive v5.0 Turbo | لوحة التحكم الحية</title>
+<title>TeleDrive v6 | لوحة التحكم الحية</title>
 <style>
 :root{
   color-scheme:light;
@@ -566,7 +566,7 @@ th,td{text-align:right;padding:8px;border-bottom:1px solid var(--border);vertica
     <div class="wrap">
   <header class="app-header">
     <div class="brand-block">
-      <h1>⚡ TeleDrive v5.0 Turbo — لوحة التحكم الحية</h1>
+      <h1>⚡ TeleDrive v6 — لوحة التحكم الحية</h1>
       <div class="sub">نفس محرك النقل والطابور الحقيقي، بلا أي بيانات وهمية</div>
     </div>
     <div class="header-actions">
@@ -2500,7 +2500,7 @@ def create_web_app(ctx: Any):
     from fastapi.middleware.cors import CORSMiddleware
 
     bridge = TeleDriveWebBridge(ctx)
-    app = FastAPI(title="TeleDrive v5.0 Turbo Web Dashboard", version=__version__)
+    app = FastAPI(title="TeleDrive v6", version=__version__)
     app.state.bridge = bridge
     app.state.ctx = ctx
     # One random capability per Colab runtime. It is never stored on Vercel;
