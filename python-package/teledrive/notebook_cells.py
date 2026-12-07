@@ -932,7 +932,16 @@ else:
     restored = ctx.session_vault.autorestore()
     print("telegram restore:", restored.message_key)
 
-ctx.checkpoints.restore_and_reconcile()               # safe state, no auto-resume
+ctx.checkpoints.restore_and_reconcile()               # restore state, then reconcile with Drive
+# Restart/resume: a VM kill leaves the copy half-done. Continue it right
+# here so a restart needs no extra click. auto_resume refuses on its own
+# when the operator paused the run or Telegram is not connected yet.
+try:
+    _resume = ctx.channel_copy.auto_resume()
+    _resume_label = 'resumed' if _resume.get('resumed') else (_resume.get('reason') or 'nothing-pending')
+    print('copy auto-resume:', _resume_label)
+except Exception as _resume_exc:
+    print('copy auto-resume skipped:', type(_resume_exc).__name__, _resume_exc)
 
 # UI_MODE: Three DIFFERENT frontends, one ApplicationContext/Telegram/Drive.
 #   Classic_Gradio_Backup : original Gradio UI in Colab (port 7860).
