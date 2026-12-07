@@ -26,17 +26,33 @@ def _snapshot_items() -> list[dict[str, Any]]:
     return [i.to_dict() for i in db.list_items(limit=10_000)]
 
 
-def make_snapshot() -> dict[str, Any]:
-    return {
+def make_snapshot(engine_status: Optional[str] = None) -> dict[str, Any]:
+    """Snapshot the queue rows, and record the engine state when asked.
+
+    The engine state is what makes a deliberate pause survive a restart: the
+    rows alone say nothing about whether the operator wanted them to run.
+    """
+    snapshot = {
         "generated": now_iso(),
         "counts": db.counts_by_state(),
         "items": _snapshot_items(),
     }
+    if engine_status:
+        snapshot["engine_status"] = str(engine_status)
+    return snapshot
 
 
-def persist_local() -> Path:
+def snapshot_engine_status(snap: Any) -> Optional[str]:
+    """The engine state recorded in a snapshot, or None when it carries none."""
+    if not isinstance(snap, dict):
+        return None
+    status = str(snap.get("engine_status") or "").strip().lower()
+    return status or None
+
+
+def persist_local(engine_status: Optional[str] = None) -> Path:
     CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
-    snap = make_snapshot()
+    snap = make_snapshot(engine_status)
     path = CHECKPOINTS_DIR / f"{CHECKPOINT_PREFIX}{snap['generated'].replace(':', '-')}.json"
     atomic_write_bytes(path, json.dumps(snap, ensure_ascii=False, indent=2).encode("utf-8"))
     # prune older than 10
@@ -49,9 +65,9 @@ def persist_local() -> Path:
     return path
 
 
-def persist(drive=None) -> Optional[str]:
+def persist(drive=None, engine_status: Optional[str] = None) -> Optional[str]:
     """Best-effort checkpoint. Never used as a durability guarantee."""
-    path = persist_local()
+    path = persist_local(engine_status)
     if drive is None:
         return None
     try:
