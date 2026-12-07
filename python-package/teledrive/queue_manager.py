@@ -1,6 +1,7 @@
 """Queue manager: ONLY module allowed to mutate item state."""
 from __future__ import annotations
 
+import threading
 from concurrent.futures import CancelledError
 from typing import Iterable, Optional
 
@@ -270,6 +271,10 @@ class QueueManager:
         # Parallel FILES, not parallel streams inside one file: that is where
         # the measured throughput comes from (0.72 MB/s one stream, 5.24 at 8).
         manager.set_workers(max(int(ctx.config.concurrency_value() or 1), COPY_UPLOAD_WORKERS))
+        from . import keep_alive, run_summary
+
+        run_summary.next_run_seq()
+        keep_alive.ensure_running()
         self._future = ctx.aio.submit(manager.run())
         self._future.add_done_callback(self._on_run_done)
         self._status = "running"
@@ -307,6 +312,10 @@ class QueueManager:
         manager.reset_run_flags()
         manager.set_scope([i.id for i in items])
         manager.set_workers(ctx.config.concurrency_value())
+        from . import keep_alive, run_summary
+
+        run_summary.next_run_seq()
+        keep_alive.ensure_running()
         self._future = ctx.aio.submit(manager.run())
         self._future.add_done_callback(self._on_run_done)
         self._status = "running"
@@ -346,6 +355,46 @@ class QueueManager:
             )
         if is_current and self._status == "running":
             self._status = "idle"
+        if is_current:
+            self._notify_finished()
+
+    def _notify_finished(self) -> None:
+        """Send the one completion message when the last row has settled.
+
+        This is reached from a drain done-callback, which runs on the shared
+        runtime loop thread. The message is awaited on that same loop, so a
+        blocking send from here would deadlock it, and submitting from inside
+        the loop is refused outright. When the callback is on the loop thread
+        the whole job moves to a worker thread, which may block on the loop.
+        """
+        if self.ctx is None:
+            return
+        aio = getattr(self.ctx, "aio", None)
+        on_loop = bool(aio is not None and getattr(aio, "on_loop_thread", lambda: False)())
+        if on_loop:
+            threading.Thread(
+                target=self._send_finish_notification,
+                name="td-finish-notify",
+                daemon=True,
+            ).start()
+            return
+        self._send_finish_notification()
+
+    def _send_finish_notification(self) -> None:
+        """The finish message itself. Never raises into a run."""
+        from . import keep_alive, run_summary
+
+        if self.ctx is None:
+            return
+        try:
+            result = run_summary.notify_if_finished(self.ctx)
+        except Exception as exc:  # noqa: BLE001 - never break a run
+            _log.warning("finish notification skipped: %s", exc)
+            return
+        if result.get("sent"):
+            db.add_event("", "notify", "finish notification delivered", {"run": result.get("run")})
+        # The run is over: an idle notebook is allowed to sleep again.
+        keep_alive.stop_if_idle()
 
 
     def _manager(self):
@@ -406,6 +455,11 @@ class QueueManager:
         for item in db.items_in_states(["Paused"]):
             if self.try_transition(item.id, "Pending", reason="resumed"):
                 revived += 1
+        if revived:
+            # Work is queued again, so the session must be held awake from here.
+            from . import keep_alive
+
+            keep_alive.ensure_running()
         if manager is not None and revived:
             # A Paused worker may have returned while the previous drain future
             # still reports running. That old drain has already recorded this

@@ -317,5 +317,6 @@
   "warn.concurrency_high": "Warning: more than 8 workers can exhaust Colab RAM or trigger Telegram FloodWait. Allowed, but at your own risk.",
   "warn.drive_almost_full": "Drive is more than 90% full.",
   "zone.connection.hint": "Live connection status and Telegram/Drive sign-in. A «connected» chip appears only after a real connection succeeds.",
-  "zone.settings_export.hint": "Configure concurrency, language and theme, recovery and checkpoints, then build the package / Colab cells."
+  "zone.settings_export.hint": "Configure concurrency, language and theme, recovery and checkpoints, then build the package / Colab cells.",
+  "msg.run_finished": "Copy finished — {done} uploaded, {failed} failed, {skipped} skipped, {total} total."
 }
