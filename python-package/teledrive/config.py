@@ -236,7 +236,7 @@ class RuntimeConfig:
     share_public: bool = False
     manual_concurrency: int | None = None
     drive_folder_id: str | None = None
-    version: str = "5.0.0"
+    version: str = "6.0.0"
     spec_version: str = "5.0.0"
     extra: dict = field(default_factory=dict)
 
