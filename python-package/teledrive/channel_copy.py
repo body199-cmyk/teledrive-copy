@@ -407,6 +407,13 @@ def _on_loop_thread(aio: Any) -> bool:
         return False
 
 
+#: How long a refresh waits for a channel's index lock before giving up.
+#: The lock is what stops two publishes overlapping; a wedged holder (a
+#: FloodWait on the pin, a stuck upload) must not queue every later refresh for
+#: that channel behind it for the life of the process.
+INDEX_LOCK_WAIT_SECONDS = 120.0
+
+
 class ChannelCopyService:
     """Application service for the Telegram-channel destination."""
 
@@ -1029,8 +1036,29 @@ class ChannelCopyService:
         lock = self._index_locks.get(chat_id)
         if lock is None:
             lock = self._index_locks[chat_id] = asyncio.Lock()
-        async with lock:
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=INDEX_LOCK_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            # Someone has held this channel's lock past the ceiling. Publishing
+            # now would put two indexes in the channel at once, which is the
+            # defect the lock exists for, so this refresh stands down instead of
+            # waiting for the life of the process. The next refresh tries again.
+            _log.warning(
+                "index publish for %s skipped: lock held past %.0fs",
+                chat_id,
+                INDEX_LOCK_WAIT_SECONDS,
+            )
+            db.add_event(
+                "",
+                "index",
+                "index publish skipped: lock wait timed out",
+                {"chat_id": chat_id, "waited_seconds": INDEX_LOCK_WAIT_SECONDS},
+            )
+            return {"published": False, "reason": "lock-timeout", "chat_id": chat_id}
+        try:
             return await self._refresh_index_locked(chat_id)
+        finally:
+            lock.release()
 
     async def _refresh_index_locked(self, chat_id: int) -> dict[str, Any]:
         client = self._telegram()
