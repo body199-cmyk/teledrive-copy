@@ -24,6 +24,14 @@ class _Aio:
     def __init__(self) -> None:
         self.submitted: list = []
 
+    def run(self, coro):
+        # The frozen-row recovery reconciles the destination first, and that scan
+        # is awaited through the shared runtime. Without this the fake made the
+        # scan fail, which now correctly holds the recovery back.
+        import asyncio
+
+        return asyncio.run(coro)
+
     def submit(self, coro):
         self.submitted.append(coro)
         close = getattr(coro, "close", None)

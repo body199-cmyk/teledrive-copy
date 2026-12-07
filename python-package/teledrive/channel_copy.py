@@ -1598,11 +1598,23 @@ class ChannelCopyService:
         if self.ctx.queue_manager.running():
             return {"resumed": False, "reason": "already-running", **restore}
         in_flight = self._in_flight_destinations()
+        blocked: dict[int, str] = {}
         for chat_id in in_flight:
-            self.reconcile_destination(chat_id)
+            scan = self.reconcile_destination(chat_id)
+            if scan.get("error"):
+                blocked[chat_id] = str(scan["error"])
         recovered = 0
+        held = 0
         for item in db.items_in_states(["Downloading", "Uploading", "Verifying"]):
             if item.destination_kind != DESTINATION_TELEGRAM:
+                continue
+            if _row_int(item.destination_chat_id) in blocked:
+                # The scan could not say whether this file already landed, and
+                # its destination id was never saved, so the post-time check has
+                # nothing to look up. Re-queueing it here is how one lecture ends
+                # up in the channel twice; it stays where the kill left it and
+                # the next resume attempt retries the scan.
+                held += 1
                 continue
             if self.ctx.queue_manager.try_transition(
                 item.id, "NeedsRetry", reason="channel recovered after restart"
@@ -1610,6 +1622,13 @@ class ChannelCopyService:
                 recovered += 1
         if recovered:
             db.add_event("", "copy", "in-flight rows recovered on resume", {"rows": recovered})
+        if blocked:
+            db.add_event(
+                "",
+                "copy",
+                "resume held back: destination scan failed",
+                {"destinations": sorted(blocked), "rows_held": held},
+            )
         with db.cursor() as cursor:
             pending = cursor.execute(
                 "SELECT COUNT(*) AS n FROM media_items WHERE destination_kind = ? "
@@ -1617,6 +1636,17 @@ class ChannelCopyService:
                 (DESTINATION_TELEGRAM,),
             ).fetchone()
         pending_count = _row_int(pending["n"] if pending is not None else 0)
+        if blocked:
+            # A channel that could not be read is not resumed at all: the next
+            # attempt retries the scan rather than risking a second post.
+            return {
+                "resumed": False,
+                "reason": "scan-failed",
+                "blocked": blocked,
+                "held": held,
+                "pending": pending_count,
+                **restore,
+            }
         if pending_count <= 0:
             return {"resumed": False, "reason": "nothing-pending", **restore}
         with db.cursor() as cursor:
@@ -1632,7 +1662,9 @@ class ChannelCopyService:
         reconciled = set(in_flight)
         for chat_id in destinations:
             if chat_id not in reconciled:
-                self.reconcile_destination(chat_id)
+                scan = self.reconcile_destination(chat_id)
+                if scan.get("error"):
+                    blocked[chat_id] = str(scan["error"])
             self.reset_gate(chat_id)
         # Resume through the CHANNEL start, never through start_selected(): that
         # is the Drive start, it asks drive_folders for a destination folder and
@@ -1641,13 +1673,30 @@ class ChannelCopyService:
         # into a channel never sends a byte to Drive and needs no folder.
         started: dict[str, Any] = {"status": "idle", "started": 0}
         for chat_id in destinations:
+            if chat_id in blocked:
+                continue
             try:
                 started = self.ctx.queue_manager.start_channel_copy(chat_id)
             except NothingSelectedError:
                 continue
             break
+        if blocked and started.get("status") != "running":
+            return {
+                "resumed": False,
+                "reason": "scan-failed",
+                "blocked": blocked,
+                "held": held,
+                "pending": pending_count,
+                **restore,
+            }
         _log.info("copy auto-resume: %s", self.status_line())
-        return {"resumed": True, "pending": pending_count, "start": started, **restore}
+        return {
+            "resumed": True,
+            "pending": pending_count,
+            "start": started,
+            "blocked": blocked,
+            **restore,
+        }
 
     def supervise_once(self) -> dict[str, Any]:
         """Watchdog for a long copy: notice a silent run and restart it.
