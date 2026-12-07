@@ -956,12 +956,24 @@ class CheckpointService:
         except InvalidCheckpointError as exc:
             raise TeleDriveError(str(exc), "msg.recovery_corrupt") from exc
         imported = checkpoint_manager.apply_snapshot(snapshot)
+        engine_status = checkpoint_manager.snapshot_engine_status(snapshot)
+        if engine_status == "paused":
+            # The operator paused before the restart. The rows are restored, the
+            # engine comes back paused, and auto_resume answers operator-paused
+            # instead of starting a copy nobody asked to start.
+            self.ctx.queue_manager.mark_paused()
+            db.add_event("", "checkpoint", "pause restored after restart", {})
         reconciled: dict[str, Any] = {}
         if drive is not None:
             reconciled = checkpoint_manager.reconcile_with_drive(
                 drive, self.ctx.queue_manager
             )
-        return {"imported": imported, "reconciled": reconciled, "message_key": "msg.recovery_ok"}
+        return {
+            "imported": imported,
+            "reconciled": reconciled,
+            "engine_status": engine_status,
+            "message_key": "msg.recovery_ok",
+        }
 
 
 # --------------------------------------------------------------------------

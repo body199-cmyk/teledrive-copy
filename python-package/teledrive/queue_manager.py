@@ -149,6 +149,14 @@ class QueueManager:
     def status_label(self) -> str:
         return self._status
 
+    def mark_paused(self) -> None:
+        """Re-apply a pause that a checkpoint recorded before the restart.
+
+        Called after a restore: the rows are back, and the engine must come back
+        paused rather than quietly resuming work the operator stopped.
+        """
+        self._status = "paused"
+
     def apply_concurrency(self, workers: int) -> int:
         """Clamp to 1..HARD_CONCURRENCY_CAP and forward the clamped value."""
         from .config import HARD_CONCURRENCY_CAP
@@ -400,12 +408,12 @@ class QueueManager:
     def _manager(self):
         return getattr(self._require_ctx(), "transfer_manager", None)
 
-    def _safe_checkpoint(self) -> dict:
+    def _safe_checkpoint(self, engine_status: str | None = None) -> dict:
         """Best-effort checkpoint used by Pause. Never raises."""
         from . import checkpoint_manager
 
         try:
-            path = checkpoint_manager.persist_local()
+            path = checkpoint_manager.persist_local(engine_status)
         except Exception as exc:  # pragma: no cover - defensive
             _log.warning("pause checkpoint (local) failed: %s", exc)
             return {"local": None, "drive_file_id": None}
@@ -413,7 +421,7 @@ class QueueManager:
         drive = getattr(self.ctx, "drive_client", None) if self.ctx else None
         if drive is not None:
             try:
-                file_id = checkpoint_manager.persist(drive)
+                file_id = checkpoint_manager.persist(drive, engine_status)
             except Exception as exc:  # pragma: no cover - defensive
                 _log.warning("pause checkpoint (drive) failed: %s", exc)
         return {"local": str(path), "drive_file_id": file_id}
@@ -429,7 +437,10 @@ class QueueManager:
         if manager is not None:
             manager.pause()
         # A safe checkpoint is exported BEFORE the queue is declared paused.
-        checkpoint = self._safe_checkpoint()
+        # The snapshot carries the paused state so the pause survives a
+        # restart: without it the rows come back but nothing remembers that the
+        # operator stopped them on purpose.
+        checkpoint = self._safe_checkpoint(engine_status="paused")
         db.add_event("", "checkpoint", "pause", checkpoint)
         self._status = "paused"
         snapshot = self.snapshot()
@@ -478,6 +489,14 @@ class QueueManager:
         # A queue with no active drain and no revived Paused row is idle.  Do
         # not display a false running badge merely because Resume was clicked.
         self._status = "running" if self.running() else "idle"
+        # A deliberate resume clears the pause marker, so the next restart does
+        # not put the engine back into the paused state.
+        try:
+            from . import checkpoint_manager
+
+            checkpoint_manager.persist_local("running")
+        except Exception:  # pragma: no cover - defensive
+            pass
         snapshot = self.snapshot()
         snapshot["resumed"] = revived
         return snapshot
