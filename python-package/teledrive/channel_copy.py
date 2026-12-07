@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from . import channels
 from . import database as db
 from .channel_index import IndexEntry, build_index_parts, publish_index
 from .config import (
@@ -1866,3 +1867,85 @@ class ChannelCopyService:
         close = getattr(coro, "close", None)
         if close:
             close()
+
+    # ---- saved channels and one-off uploads --------------------------------
+    #
+    # The dashboard shows a channel list instead of asking for a link on every
+    # action, and it can put one local file into a channel without a copy run.
+    # Resolution lives here because it needs the Telegram client; the list
+    # itself is plain settings data in :mod:`teledrive.channels`.
+
+    def resolve_channel(self, target: Any) -> dict[str, Any]:
+        """Resolve an invite link, a t.me link, an @username or an id."""
+        return self._resolve_ref(target).as_dict()
+
+    def save_channel(self, target: Any, note: str = "") -> dict[str, Any]:
+        """Resolve a channel and keep it in the list the panel shows."""
+        ref = self._resolve_ref(target)
+        entry = channels.add(ref.as_dict(), note)
+        db.add_event(
+            "",
+            "channels",
+            "channel saved",
+            {"chat_id": entry["id"], "title": entry["title"]},
+        )
+        return entry
+
+    def list_channels(self) -> list[dict[str, Any]]:
+        return channels.list_saved()
+
+    def forget_channel(self, chat_id: Any) -> dict[str, Any]:
+        result = channels.remove(chat_id)
+        if result.get("removed"):
+            db.add_event("", "channels", "channel removed", {"chat_id": result["id"]})
+        return result
+
+    def upload_file(self, destination: Any, file_path: str, caption: str = "") -> dict[str, Any]:
+        """Post one local file into a channel: video as video, anything else as a file.
+
+        Nothing is queued and no row is created. This is the "put this file in
+        that channel now" action, so a failure is reported to the caller rather
+        than parked for a retry nobody would watch.
+        """
+        ref = self._resolve_ref(destination)
+        path = Path(str(file_path or "")).expanduser()
+        if not path.is_file():
+            raise TeleDriveError(
+                "file not found: %s" % (path.name or str(file_path or "")), "err.file_missing"
+            )
+        client = self._telegram()
+        probe = probe_media(path)
+        as_video = bool(
+            getattr(probe, "is_video", False)
+            and getattr(probe, "width", 0)
+            and getattr(probe, "height", 0)
+        )
+        if as_video:
+            message = self.ctx.aio.run(
+                client.send_channel_video(
+                    ref.chat_id, str(path), path.name, probe, caption=caption or None
+                )
+            )
+        else:
+            message = self.ctx.aio.run(
+                client.send_channel_document(
+                    ref.chat_id, str(path), path.name, caption=caption or None
+                )
+            )
+        message_id = int(getattr(message, "id", 0) or 0)
+        result = {
+            "sent": True,
+            "chat_id": ref.chat_id,
+            "title": ref.title,
+            "name": path.name,
+            "kind": "video" if as_video else "document",
+            "message_id": message_id,
+            "size_bytes": path.stat().st_size,
+        }
+        db.add_event(
+            "",
+            "channels",
+            "file uploaded",
+            {"chat_id": ref.chat_id, "name": path.name, "message_id": message_id},
+        )
+        return result
