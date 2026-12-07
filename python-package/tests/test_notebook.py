@@ -216,3 +216,33 @@ def test_copy_cell_resumes_and_reports_without_the_dashboard():
     assert "status_line()" in copy_cell
     assert "supervise_once()" in copy_cell
     assert "threading.Thread" in copy_cell
+
+
+def test_cell_4_auto_resumes_the_copy_after_a_restart(notebooks):
+    """A killed VM must continue the copy without an extra click.
+
+    Cell 4 used to restore state and stop ("no auto-resume"), so a restart
+    silently left a half-done copy until someone ran cell 5. The call is
+    guarded on purpose: auto_resume refuses by itself when the operator paused
+    the run or Telegram is not connected yet, and a failure here must never
+    stop the launch cell from starting the UI.
+    """
+    cell = notebook_cells.CELL_4
+    assert "ctx.channel_copy.auto_resume()" in cell
+    assert "copy auto-resume:" in cell
+    assert "except Exception as _resume_exc" in cell
+    assert "no auto-resume" not in cell
+
+
+def test_the_resume_call_sits_after_the_restore(notebooks):
+    cell = notebook_cells.CELL_4
+    assert cell.index("restore_and_reconcile()") < cell.index("ctx.channel_copy.auto_resume()")
+    for path in notebook_cells.NOTEBOOK_PATHS:
+        cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+        texts = []
+        for cell in cells:
+            source = cell.get("source", "")
+            texts.append("".join(source) if isinstance(source, list) else str(source))
+        launch = [t for t in texts if "restore_and_reconcile()" in t]
+        assert launch, path
+        assert "ctx.channel_copy.auto_resume()" in launch[0], path
