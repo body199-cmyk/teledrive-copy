@@ -27,6 +27,14 @@ class _Aio:
     def __init__(self) -> None:
         self.submitted: list = []
 
+    def run(self, coro):
+        # The destination scan is awaited through the shared runtime; a fake
+        # without it made reconcile_destination fail on an AttributeError, which
+        # used to be swallowed and now correctly holds the resume back.
+        import asyncio
+
+        return asyncio.run(coro)
+
     def submit(self, coro):
         self.submitted.append(coro)
         close = getattr(coro, "close", None)
