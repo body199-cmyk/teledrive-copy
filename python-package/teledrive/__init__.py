@@ -1,4 +1,4 @@
-"""TeleDrive v5.0 — Telegram → Google Drive transfer manager for Google Colab."""
+"""TeleDrive v6 — Telegram → Google Drive transfer manager for Google Colab."""
 
-__version__ = "5.0.0"
+__version__ = "6.0.0"
 __spec_version__ = "5.0.0"
